@@ -7824,6 +7824,60 @@ static BOOL oceanPlanLoggedThisRound = NO;
 
             if (isPkOrPvp) {
                 self.lastPkInteractionTime = [[NSDate date] timeIntervalSince1970];
+
+                // ── 修复：PK 榜能量球自动收取（保留防卡死隔离）────────────────────
+                // 原逻辑：识别到 PK 榜回包后直接 return，把榜上好友的能量球数据一起丢弃，
+                //         导致"进 PK 榜后好友能量不偷了"。
+                // 修复：在 return 前，仅从回包里提取"明确可收"的好友，走原生 queryFriendsBubbles 收取；
+                //       不写 friendsRank 缓存、不绑定 Bridge、不发任务/签到等侧链，前端视图保持独立，
+                //       因此不会重新引入"稍等片刻"死锁。加 3 秒节流避免翻页时狂发请求。
+                if (self.enableAutoCollect) {
+                    NSArray *pkRankList = ([resData[@"totalDatas"] isKindOfClass:NSArray.class] && [resData[@"totalDatas"] count] > 0) ? resData[@"totalDatas"] :
+                                          (([dict[@"totalDatas"] isKindOfClass:NSArray.class] && [dict[@"totalDatas"] count] > 0) ? dict[@"totalDatas"] :
+                                          ([resData[@"friendRanking"] isKindOfClass:NSArray.class] ? resData[@"friendRanking"] :
+                                          ([dict[@"friendRanking"] isKindOfClass:NSArray.class] ? dict[@"friendRanking"] : nil)));
+                    if (pkRankList.count) {
+                        static NSTimeInterval lastPkRobAt = 0;
+                        NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
+                        if (nowSec - lastPkRobAt >= 3.0) {
+                            lastPkRobAt = nowSec;
+                            long long nowMs = (long long)(nowSec * 1000.0);
+                            __block NSUInteger picked = 0;
+                            NSMutableArray<NSString *> *pkTargets = [NSMutableArray array];
+                            for (NSDictionary *item in pkRankList) {
+                                if (![item isKindOfClass:NSDictionary.class]) continue;
+                                NSString *uid = [AntForestManager extractUserIdFromDictionary:item];
+                                if (!uid.length) continue;
+                                BOOL collectable = [[item objectForKey:@"canCollectEnergy"] isEqualToNumber:@1];
+                                id laterObj = item[@"canCollectLaterTime"];
+                                if (!collectable && [laterObj respondsToSelector:@selector(longLongValue)] && [laterObj longLongValue] > 0 && [laterObj longLongValue] <= nowMs) {
+                                    collectable = YES; // 预告已成熟
+                                }
+                                if (!collectable) continue;
+                                // 保护罩好友跳过
+                                BOOL shielded = NO;
+                                @synchronized (self) {
+                                    shielded = ([sShieldedFriendsExpireMs[uid] longLongValue] > nowMs);
+                                }
+                                if (shielded) continue;
+                                if (![pkTargets containsObject:uid]) {
+                                    [pkTargets addObject:uid];
+                                    picked++;
+                                }
+                            }
+                            if (picked) {
+                                [self recordStage:[NSString stringWithFormat:@"PK榜 · 识别到 %lu 位可收能量好友，开始收取", (unsigned long)picked]];
+                                for (NSString *uid in pkTargets) {
+                                    dispatch_async(globalSerialQueueQuery, ^{
+                                        [[AntForestManager sharedInstance] queryFriendsBubbles:uid];
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                // ── 修复结束 ────────────────────────────────────────────────────
+
                 // 用户在前端 H5 手动交互 PK 榜/排位赛/挑战赛：
                 // 保持前端视图完全独立，绝不触发后台气泡匹配、任务刷新、签到、巡护等一切侧链逻辑，彻底杜绝死锁与卡顿！
                 [self recordStage:@"诊断 · 捕获PK/排位赛交互回包，保持前端视图独立，跳过自动化逻辑"];
