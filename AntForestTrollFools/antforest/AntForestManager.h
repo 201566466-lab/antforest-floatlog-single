@@ -52,6 +52,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(atomic, copy) NSString *loopCurrentPage;           // 当前轮跳页面名（森林/农场/庄园）
 @property(atomic, copy) NSString *loopStatus;                // 轮跳状态描述（供悬浮窗显示）
 @property(assign, nonatomic) NSInteger loopRound;            // 已完成的轮跳圈数
+- (void)loopPushPageWithURL:(NSString *)url pageName:(NSString *)pageName;  // 跳转端内H5页面（轮跳用）
 
 @property (nonatomic, strong) NSTimer *autoCollectTimer; //后台任务定时器
 @property(nonatomic, copy, nullable) NSString *lastCleanedOceanUserId;
