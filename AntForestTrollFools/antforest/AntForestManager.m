@@ -2053,6 +2053,45 @@ static BOOL vitalityTaskRunning = NO;
 static NSInteger sFloatQueueTotal = 0;
 static NSInteger sFloatQueueDone = 0;
 static NSString *sFertDate = nil;
+// v3.1 肥料统计：按任务 key 去重的今日累计集合（跨天清零）
+static NSMutableSet<NSString *> *sFertCountedKeys = nil;
+
+// 解析奖励数：NSNumber 直接取；NSString 用扫描器提取第一个整数（"50肥"→50、"50-100"→50）
+static NSInteger AFFarmParseAwardNumber(id raw) {
+    if ([raw isKindOfClass:NSNumber.class]) return [raw integerValue];
+    if ([raw isKindOfClass:NSString.class]) {
+        NSInteger v = 0;
+        NSScanner *sc = [NSScanner scannerWithString:(NSString *)raw];
+        if ([sc scanInteger:&v]) return v;
+    }
+    return 0;
+}
+
+// 累加今日肥料（按 taskKey 去重、跨天清零），返回本次实际累加值，并主动发通知刷新悬浮窗
+static NSInteger AFFarmAddFertilizer(AntForestManager *manager, NSString *taskKey, NSInteger award) {
+    if (award <= 0 || taskKey.length == 0 || !manager) return 0;
+    NSString *td = getCurrentDateString();
+    if (![sFertDate isEqualToString:td]) {
+        sFertDate = td;
+        sFertCountedKeys = [NSMutableSet set];
+        manager.todayFertilizer = 0;
+    }
+    if (!sFertCountedKeys) sFertCountedKeys = [NSMutableSet set];
+    BOOL added = NO;
+    @synchronized(sFertCountedKeys) {
+        if (![sFertCountedKeys containsObject:taskKey]) {
+            [sFertCountedKeys addObject:taskKey];
+            added = YES;
+        }
+    }
+    if (!added) return 0;
+    manager.todayFertilizer = manager.todayFertilizer + award;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"LogUpdated" object:nil];
+    });
+    return award;
+}
+
 static NSMutableSet<NSString *> *gDailyCompletedTasks = nil;
 static NSMutableSet<NSString *> *gDailyFailedTasks = nil;
 static NSMutableSet<NSString *> *gDailyLoggedClaimKeys = nil;
@@ -2066,6 +2105,12 @@ static NSMutableDictionary<NSString *, NSNumber *> *gVitalityTaskRetryCounts = n
 
 static void initDailyTaskCache(void) {
     NSString *today = getCurrentDateString();
+    // v3.1 肥料统计跨天清零
+    if (![sFertDate isEqualToString:today]) {
+        sFertDate = today;
+        sFertCountedKeys = [NSMutableSet set];
+        [AntForestManager sharedInstance].todayFertilizer = 0;
+    }
     if (!gDailyLoggedClaimKeys) {
         gDailyLoggedClaimKeys = [NSMutableSet set];
     }
@@ -4223,13 +4268,15 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                         saveDailyTaskCache();
                     }
                     if (shouldLogClaimSuccess) {
-                        NSString *moduleTag = ([resolvedKey containsString:@"FARM"] || [resolvedKey containsString:@"ORCHARD"]) ? @"芭芭农场" : (([resolvedKey containsString:@"DRAW"] || [resolvedKey containsString:@"LOTTERY"]) ? @"森林寻宝" : (([resolvedKey containsString:@"MONOPOLY"] || [resolvedKey containsString:@"HSDWY"]) ? @"新版保护地" : (([resolvedKey containsString:@"RESCUE"] || [resolvedKey containsString:@"OCEAN"]) ? @"神奇海洋" : ([resolvedKey containsString:@"AIFISH"] ? @"AI摸鱼" : ([resolvedKey containsString:@"acc_task"] ? @"阶梯大奖" : @"领奖励")))));
+                        // v3.1：大小写不敏感 + 覆盖农场全部 sceneCode（数字/BABA_前缀/ORCHARD）
+                        NSString *moduleKeyU = resolvedKey.uppercaseString;
+                        NSString *moduleTag = ([moduleKeyU containsString:@"FARM"] || [moduleKeyU containsString:@"ORCHARD"] || [moduleKeyU containsString:@"BABA_"] || [resolvedKey isEqualToString:@"10021"] || [resolvedKey isEqualToString:@"3646"] || [moduleKeyU containsString:@"10021"] || [moduleKeyU containsString:@"3646"]) ? @"芭芭农场" : (([moduleKeyU containsString:@"DRAW"] || [moduleKeyU containsString:@"LOTTERY"]) ? @"森林寻宝" : (([moduleKeyU containsString:@"MONOPOLY"] || [moduleKeyU containsString:@"HSDWY"]) ? @"新版保护地" : (([moduleKeyU containsString:@"RESCUE"] || [moduleKeyU containsString:@"OCEAN"]) ? @"神奇海洋" : ([moduleKeyU containsString:@"AIFISH"] ? @"AI摸鱼" : ([resolvedKey containsString:@"acc_task"] ? @"阶梯大奖" : @"领奖励")))));
                         if ([moduleTag isEqualToString:@"芭芭农场"]) {
-                            NSString *td = getCurrentDateString();
-                            if (![sFertDate isEqualToString:td]) { sFertDate = td; self.todayFertilizer = 0; }
+                            // v3.1：走统一累加函数（按 key 去重、跨天清零、主动刷新）。
+                            // 原实现多处 sceneCode（数字/BABA_前缀）被判成"领奖励"，肥料永远加不到。
                             NSDictionary *fertVO = [data[@"taskConfigResultVO"] isKindOfClass:NSDictionary.class] ? data[@"taskConfigResultVO"] : ([args[@"taskConfigResultVO"] isKindOfClass:NSDictionary.class] ? args[@"taskConfigResultVO"] : nil);
-                            NSInteger fert = [data[@"incAwardCount"] integerValue] ?: [args[@"incAwardCount"] integerValue] ?: [fertVO[@"awardCount"] integerValue];
-                            if (fert > 0) self.todayFertilizer += fert;
+                            NSInteger fert = AFFarmParseAwardNumber(data[@"incAwardCount"] ?: args[@"incAwardCount"] ?: fertVO[@"awardCount"]);
+                            if (fert > 0) AFFarmAddFertilizer(self, resolvedKey, fert);
                         }
                         if (isRightsSuccess) {
                             NSDictionary *tcVO = [data[@"taskConfigResultVO"] isKindOfClass:NSDictionary.class] ? data[@"taskConfigResultVO"] : ([args[@"taskConfigResultVO"] isKindOfClass:NSDictionary.class] ? args[@"taskConfigResultVO"] : nil);
@@ -6786,6 +6833,10 @@ static void extractFarmTasksRecursive(id obj, int depth, NSMutableArray *outTask
                 }
                 
                 if ([taskStatus isEqualToString:@"RECEIVED"]) {
+                    // v3.1 肥料兜底统计：任务列表明确显示"已领取"且带奖励数时按 taskKey 去重累加。
+                    // 领奖回包路径（moduleTag 判定）失效时，靠这条稳定通道也能让肥料统计正确增长。
+                    NSInteger fertAward = AFFarmParseAwardNumber(rawAward);
+                    if (fertAward > 0) AFFarmAddFertilizer(self, taskKey, fertAward);
                     @synchronized(self) {
                         if (taskKey.length) {
                             [gDailyCompletedTasks addObject:taskKey];

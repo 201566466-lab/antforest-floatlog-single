@@ -6,7 +6,9 @@
 //  作为子 view 加到支付宝 keyWindow 上——只在自身 frame 内响应触摸，
 //  其余区域天然透传给支付宝，无需 hitTest 穿透（那是 SpringBoard 方案才需要的）。
 //
-//  v3：半透明卡片 + 右下角手柄可拖动调整宽高 + 任务进度条 + 今日肥料统计。
+//  v3.1：不透明卡片 + 右下角手柄可拖动调整宽高 + 任务进度条 + 今日肥料统计。
+//  v3.1 修复：定时器加入 NSRunLoopCommonModes（原来默认 mode 在支付宝页面滚动/操作时被挂起，
+//  导致"要点一下才刷新"）；肥料/进度数据变更主动发通知，实时刷新。
 //
 
 #import "AFFloatLogView.h"
@@ -40,7 +42,7 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.65];
+        self.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:1.0];
         self.layer.cornerRadius = 5;
         self.userInteractionEnabled = YES;
     }
@@ -78,6 +80,7 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
 @property (nonatomic, strong) AFResizeHandle *resizeHandle;
 @property (nonatomic, strong) UIPanGestureRecognizer *movePan;
 @property (nonatomic, strong) UIPanGestureRecognizer *resizePan;
+@property (nonatomic, strong) NSTimer *refreshTimer;            // v3.1 CommonModes 刷新定时器
 @property (nonatomic, assign) BOOL folded;
 @property (nonatomic, assign) CGFloat expandedW;
 @property (nonatomic, assign) CGFloat expandedH;
@@ -124,9 +127,12 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
                                            selector:@selector(refresh)
                                                name:@"LogUpdated"
                                              object:nil];
-    // 1.2 秒刷新：进度条更新更跟手
-    [NSTimer scheduledTimerWithTimeInterval:1.2 target:self selector:@selector(refresh)
-                                   userInfo:nil repeats:YES];
+    // v3.1 修复：定时器加入 NSRunLoopCommonModes。
+    // 原来用 scheduledTimer 默认落在 NSDefaultRunLoopMode，支付宝页面滚动/触摸时
+    // runloop 切到 UITrackingRunLoopMode，定时器被挂起 → "页面一直不变、点一下才刷新"。
+    self.refreshTimer = [NSTimer timerWithTimeInterval:0.6 target:self selector:@selector(refresh)
+                                               userInfo:nil repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.refreshTimer forMode:NSRunLoopCommonModes];
     [self refresh];
     return self;
 }
@@ -135,7 +141,7 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
 
 - (void)buildCard {
     UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.expandedW, self.expandedH)];
-    card.backgroundColor = [UIColor colorWithRed:0.97 green:0.99 blue:0.97 alpha:0.78];
+    card.backgroundColor = [UIColor colorWithRed:0.97 green:0.99 blue:0.97 alpha:1.0];
     card.layer.cornerRadius = 16;
     card.layer.shadowColor = UIColor.blackColor.CGColor;
     card.layer.shadowOpacity = 0.16;
@@ -147,7 +153,7 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
 
     // 标题栏
     UIView *titleBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.expandedW, kTitleH)];
-    titleBar.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.86];
+    titleBar.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:1.0];
     titleBar.layer.cornerRadius = 16;
     titleBar.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
     [card addSubview:titleBar];
@@ -168,7 +174,7 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
 
     // 统计栏（能量）
     UIView *stats = [[UIView alloc] initWithFrame:CGRectMake(0, kTitleH, self.expandedW, kStatsH)];
-    stats.backgroundColor = [UIColor colorWithRed:0.91 green:0.96 blue:0.92 alpha:0.72];
+    stats.backgroundColor = [UIColor colorWithRed:0.91 green:0.96 blue:0.92 alpha:1.0];
     [card addSubview:stats];
     self.statsBar = stats;
 
@@ -186,7 +192,7 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
 
     // 进度栏（v3）
     UIView *prog = [[UIView alloc] initWithFrame:CGRectMake(0, kTitleH + kStatsH, self.expandedW, kProgH)];
-    prog.backgroundColor = [UIColor colorWithRed:0.86 green:0.93 blue:0.87 alpha:0.70];
+    prog.backgroundColor = [UIColor colorWithRed:0.86 green:0.93 blue:0.87 alpha:1.0];
     [card addSubview:prog];
     self.progBar = prog;
 
@@ -252,7 +258,7 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
 
 - (void)buildCollapsedChip {
     UIView *chip = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kChipW, kChipH)];
-    chip.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.80];
+    chip.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:1.0];
     chip.layer.cornerRadius = kChipH / 2;
     chip.layer.shadowColor = UIColor.blackColor.CGColor;
     chip.layer.shadowOpacity = 0.18;
@@ -465,6 +471,8 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
 
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self.refreshTimer invalidate];
+    self.refreshTimer = nil;
 }
 
 @end
