@@ -2055,6 +2055,36 @@ static NSInteger sFloatQueueDone = 0;
 static NSString *sFertDate = nil;
 // v3.1 肥料统计：按任务 key 去重的今日累计集合（跨天清零）
 static NSMutableSet<NSString *> *sFertCountedKeys = nil;
+// v3.2 今日成果总览：各模块领奖次数（按 taskKey 去重、跨天清零）
+static NSMutableSet<NSString *> *sTaskCountedKeys = nil;
+
+// 今日成果总览：记录一次任务领奖（moduleTag 决定计入哪个计数器），按 taskKey 去重
+static void AFFarmAddTaskDone(AntForestManager *manager, NSString *moduleTag, NSString *taskKey) {
+    if (!manager || taskKey.length == 0) return;
+    NSString *td = getCurrentDateString();
+    static NSString *sTaskCountDate = nil;
+    if (![sTaskCountDate isEqualToString:td]) {
+        sTaskCountDate = td;
+        sTaskCountedKeys = [NSMutableSet set];
+        manager.todayLotteryDone = 0;
+        manager.todayAIFishDone = 0;
+        manager.todayFarmTaskDone = 0;
+        manager.todayTaskDone = 0;
+    }
+    if (!sTaskCountedKeys) sTaskCountedKeys = [NSMutableSet set];
+    BOOL added = NO;
+    @synchronized(sTaskCountedKeys) {
+        if (![sTaskCountedKeys containsObject:taskKey]) {
+            [sTaskCountedKeys addObject:taskKey];
+            added = YES;
+        }
+    }
+    if (!added) return;
+    manager.todayTaskDone = manager.todayTaskDone + 1;
+    if ([moduleTag isEqualToString:@"森林寻宝"]) manager.todayLotteryDone = manager.todayLotteryDone + 1;
+    else if ([moduleTag isEqualToString:@"AI摸鱼"]) manager.todayAIFishDone = manager.todayAIFishDone + 1;
+    else if ([moduleTag isEqualToString:@"芭芭农场"]) manager.todayFarmTaskDone = manager.todayFarmTaskDone + 1;
+}
 
 // 解析奖励数：NSNumber 直接取；NSString 用扫描器提取第一个整数（"50肥"→50、"50-100"→50）
 static NSInteger AFFarmParseAwardNumber(id raw) {
@@ -4271,6 +4301,8 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                         // v3.1：大小写不敏感 + 覆盖农场全部 sceneCode（数字/BABA_前缀/ORCHARD）
                         NSString *moduleKeyU = resolvedKey.uppercaseString;
                         NSString *moduleTag = ([moduleKeyU containsString:@"FARM"] || [moduleKeyU containsString:@"ORCHARD"] || [moduleKeyU containsString:@"BABA_"] || [resolvedKey isEqualToString:@"10021"] || [resolvedKey isEqualToString:@"3646"] || [moduleKeyU containsString:@"10021"] || [moduleKeyU containsString:@"3646"]) ? @"芭芭农场" : (([moduleKeyU containsString:@"DRAW"] || [moduleKeyU containsString:@"LOTTERY"]) ? @"森林寻宝" : (([moduleKeyU containsString:@"MONOPOLY"] || [moduleKeyU containsString:@"HSDWY"]) ? @"新版保护地" : (([moduleKeyU containsString:@"RESCUE"] || [moduleKeyU containsString:@"OCEAN"]) ? @"神奇海洋" : ([moduleKeyU containsString:@"AIFISH"] ? @"AI摸鱼" : ([resolvedKey containsString:@"acc_task"] ? @"阶梯大奖" : @"领奖励")))));
+                        // v3.2 今日成果总览：按模块计入领奖次数（寻宝/摸鱼/农场等）
+                        AFFarmAddTaskDone(self, moduleTag, resolvedKey);
                         if ([moduleTag isEqualToString:@"芭芭农场"]) {
                             // v3.1：走统一累加函数（按 key 去重、跨天清零、主动刷新）。
                             // 原实现多处 sceneCode（数字/BABA_前缀）被判成"领奖励"，肥料永远加不到。
@@ -6835,6 +6867,8 @@ static void extractFarmTasksRecursive(id obj, int depth, NSMutableArray *outTask
                 if ([taskStatus isEqualToString:@"RECEIVED"]) {
                     // v3.1 肥料兜底统计：任务列表明确显示"已领取"且带奖励数时按 taskKey 去重累加。
                     // 领奖回包路径（moduleTag 判定）失效时，靠这条稳定通道也能让肥料统计正确增长。
+                    // v3.2 今日成果总览：已领取的农场任务计入完成数（与领奖回包共享去重）
+                    AFFarmAddTaskDone(self, @"芭芭农场", taskKey);
                     NSInteger fertAward = AFFarmParseAwardNumber(rawAward);
                     if (fertAward > 0) AFFarmAddFertilizer(self, taskKey, fertAward);
                     @synchronized(self) {

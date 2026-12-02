@@ -13,6 +13,7 @@
 
 #import "AFFloatLogView.h"
 #import "AntForestManager.h"
+#import "StepSimulator.h"
 
 static NSInteger const AFFloatLogViewTag = 941205;           // 与叶子按钮 941204 区分
 static NSString * const kAFFloatFoldKey  = @"AFFloatLogFolded";
@@ -21,18 +22,19 @@ static NSString * const kAFFloatPosYKey  = @"AFFloatLogPosY";
 static NSString * const kAFFloatWKey     = @"AFFloatLogW";
 static NSString * const kAFFloatHKey     = @"AFFloatLogH";
 
-static CGFloat const kExpandedWDefault = 300.0;
-static CGFloat const kExpandedHDefault = 460.0;
-static CGFloat const kMinW = 210.0;                          // 最小宽
-static CGFloat const kMinH = 260.0;                          // 最小高
+static CGFloat const kExpandedWDefault = 320.0;
+static CGFloat const kExpandedHDefault = 540.0;
+static CGFloat const kMinW = 240.0;                          // 最小宽
+static CGFloat const kMinH = 340.0;                          // 最小高
 static CGFloat const kChipW     = 150.0;
 static CGFloat const kChipH     = 40.0;
 static CGFloat const kEdge      = 10.0;
 static CGFloat const kHandleS   = 22.0;                      // 右下角调整手柄边长
 static CGFloat const kTitleH    = 50.0;                      // 标题栏
-static CGFloat const kStatsH    = 42.0;                      // 统计栏（今日/累计）
-static CGFloat const kProgH     = 40.0;                      // 进度栏（v3 新增）
-static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
+static CGFloat const kStatsH    = 42.0;                      // 统计栏（今日/累计能量）
+static CGFloat const kOverviewH = 88.0;                      // 今日成果总览（v3.2，3 行）
+static CGFloat const kProgH     = 40.0;                      // 进度栏
+static CGFloat const kHeaderH   = 220.0;                     // 50 + 42 + 88 + 40
 
 #pragma mark - 右下角调整手柄（画三条斜线做握柄纹理）
 
@@ -73,7 +75,11 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
 @property (nonatomic, strong) UIView *progBar;               // v3 进度栏
 @property (nonatomic, strong) UILabel *progLabel;            // 进度文字
 @property (nonatomic, strong) UIView *progFill;              // 进度条填充
-@property (nonatomic, strong) UILabel *fertBadge;            // 今日肥料
+@property (nonatomic, strong) UIView *overviewBar;            // v3.2 今日成果总览
+@property (nonatomic, strong) UILabel *overviewL1;            // 肥料 / 步数
+@property (nonatomic, strong) UILabel *overviewL2;            // 寻宝 / 摸鱼
+@property (nonatomic, strong) UILabel *overviewL3;            // 农场任务 / 累计任务
+@property (nonatomic, strong) UILabel *fertBadge;            // 今日肥料（进度栏内）
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UIView *collapsedChip;
 @property (nonatomic, strong) UILabel *chipLabel;
@@ -190,8 +196,36 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
     [stats addSubview:total];
     self.totalBadge = total;
 
+    // 今日成果总览（v3.2）：3 行，frame 布局避免与现有 autolayout 冲突
+    CGFloat ovY = kTitleH + kStatsH;
+    UIView *overview = [[UIView alloc] initWithFrame:CGRectMake(0, ovY, self.expandedW, kOverviewH)];
+    overview.backgroundColor = [UIColor colorWithRed:0.95 green:0.97 blue:0.94 alpha:1.0];
+    overview.layer.borderColor = [UIColor colorWithRed:0.80 green:0.88 blue:0.81 alpha:1.0].CGColor;
+    overview.layer.borderWidth = 0.5;
+    [card addSubview:overview];
+    self.overviewBar = overview;
+
+    CGFloat rowH = kOverviewH / 3.0;
+    UILabel *l1 = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, self.expandedW - 28, rowH)];
+    l1.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    l1.textColor = [UIColor colorWithRed:0.45 green:0.28 blue:0.06 alpha:1.0];
+    l1.text = @"🌱 肥料 0　🚶 步数 关";
+    [overview addSubview:l1]; self.overviewL1 = l1;
+
+    UILabel *l2 = [[UILabel alloc] initWithFrame:CGRectMake(14, rowH, self.expandedW - 28, rowH)];
+    l2.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    l2.textColor = [UIColor colorWithRed:0.06 green:0.32 blue:0.18 alpha:1.0];
+    l2.text = @"🎁 寻宝 0　🐟 摸鱼 0";
+    [overview addSubview:l2]; self.overviewL2 = l2;
+
+    UILabel *l3 = [[UILabel alloc] initWithFrame:CGRectMake(14, rowH * 2, self.expandedW - 28, rowH)];
+    l3.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    l3.textColor = [UIColor colorWithRed:0.06 green:0.32 blue:0.18 alpha:1.0];
+    l3.text = @"🌾 农场 0 项　✅ 合计 0 次";
+    [overview addSubview:l3]; self.overviewL3 = l3;
+
     // 进度栏（v3）
-    UIView *prog = [[UIView alloc] initWithFrame:CGRectMake(0, kTitleH + kStatsH, self.expandedW, kProgH)];
+    UIView *prog = [[UIView alloc] initWithFrame:CGRectMake(0, kTitleH + kStatsH + kOverviewH, self.expandedW, kProgH)];
     prog.backgroundColor = [UIColor colorWithRed:0.86 green:0.93 blue:0.87 alpha:1.0];
     [card addSubview:prog];
     self.progBar = prog;
@@ -318,6 +352,11 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
     self.card.frame = CGRectMake(0, 0, self.expandedW, self.expandedH);
     CGRect tb = self.titleBar.frame; tb.size.width = self.expandedW; self.titleBar.frame = tb;
     CGRect sb = self.statsBar.frame; sb.size.width = self.expandedW; self.statsBar.frame = sb;
+    CGRect ob = self.overviewBar.frame; ob.size.width = self.expandedW; self.overviewBar.frame = ob;
+    CGFloat rowH = kOverviewH / 3.0;
+    self.overviewL1.frame = CGRectMake(14, 0, self.expandedW - 28, rowH);
+    self.overviewL2.frame = CGRectMake(14, rowH, self.expandedW - 28, rowH);
+    self.overviewL3.frame = CGRectMake(14, rowH * 2, self.expandedW - 28, rowH);
     CGRect pb = self.progBar.frame; pb.size.width = self.expandedW; self.progBar.frame = pb;
     self.tableView.frame = CGRectMake(0, kHeaderH, self.expandedW, self.expandedH - kHeaderH);
     self.resizeHandle.frame = CGRectMake(self.expandedW - kHandleS - 4, self.expandedH - kHandleS - 4, kHandleS, kHandleS);
@@ -362,6 +401,17 @@ static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
         // 今日肥料（v3）
         NSInteger fert = manager.todayFertilizer;
         self.fertBadge.text = fert > 0 ? [NSString stringWithFormat:@"今日肥料 %ld", (long)fert] : @"肥料 0";
+
+        // ── v3.2 今日成果总览 ──
+        AFStepSimulator *step = AFStepSimulator.shared;
+        NSString *stepText = step.enabled
+            ? [NSString stringWithFormat:@"步数 开 %ld-%ld", (long)step.minStep, (long)step.maxStep]
+            : @"步数 关";
+        self.overviewL1.text = [NSString stringWithFormat:@"🌱 肥料 %ld　🚶 %@", (long)fert, stepText];
+        self.overviewL2.text = [NSString stringWithFormat:@"🎁 寻宝 %ld　🐟 摸鱼 %ld",
+                                (long)manager.todayLotteryDone, (long)manager.todayAIFishDone];
+        self.overviewL3.text = [NSString stringWithFormat:@"🌾 农场 %ld 项　✅ 合计 %ld 次",
+                                (long)manager.todayFarmTaskDone, (long)manager.todayTaskDone];
 
         self.chipLabel.text = [NSString stringWithFormat:@"收取 %lld g", today];
         [self.tableView reloadData];

@@ -41,6 +41,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property(atomic) BOOL floatTaskRunning;               // 任务队列是否运行中
 @property(atomic) NSInteger todayFertilizer;           // 今日累计肥料（农场任务奖励，单位"肥"）
 
+// ── 今日成果总览（v3.2）────────────────────────────
+@property(atomic) NSInteger todayLotteryDone;          // 森林寻宝 今日领奖次数
+@property(atomic) NSInteger todayAIFishDone;           // AI摸鱼 今日领奖次数
+@property(atomic) NSInteger todayFarmTaskDone;         // 芭芭农场 今日任务完成数
+@property(atomic) NSInteger todayTaskDone;             // 今日各模块领奖总次数
+
 @property (nonatomic, strong) NSTimer *autoCollectTimer; //后台任务定时器
 @property(nonatomic, copy, nullable) NSString *lastCleanedOceanUserId;
 @property (nonatomic, strong) NSTimer *scheduledCollectTimer;
