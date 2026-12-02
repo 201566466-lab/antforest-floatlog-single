@@ -5521,6 +5521,58 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     });
 }
 
+#pragma mark - 自动页面轮跳（v3.4）
+
+// 把指定端内 H5 页面 push 到支付宝导航栈。仅用于白名单内的 alipay H5，绝不跳外链。
+- (void)loopPushPageWithURL:(NSString *)url pageName:(NSString *)pageName {
+    if (!url.length) return;
+    // 安全闸门：只允许支付宝端内 H5 域名，杜绝淘宝/导流外链引发绿屏卡死
+    NSString *low = url.lowercaseString;
+    BOOL allowed = ([low containsString:@"alipay.com"] || [low containsString:@"alipay.net"]);
+    if (!allowed) {
+        [self recordStage:[NSString stringWithFormat:@"轮跳·拒绝非端内页面：%@", pageName ?: @"未知"]];
+        return;
+    }
+    NSString *js = [NSString stringWithFormat:
+        @"(()=>{try{if(window.AlipayJSBridge&&window.AlipayJSBridge.call){"
+        "window.AlipayJSBridge.call('pushWindow',{url:'%@',animated:true});"
+        "}}catch(e){console.log('loop push err',e);}})();", url];
+    [self executeLoopPushScriptOnWebView:js];
+    self.loopCurrentPage = pageName ?: @"跳转中";
+    self.loopStatus = [NSString stringWithFormat:@"正在跳转 → %@", pageName ?: @""];
+    [self recordStage:[NSString stringWithFormat:@"轮跳：跳转 → %@", pageName ?: @""]];
+}
+
+// 与 executeRewardTaskScriptOnWebView 相同的注入通道，但遍历所有可见 WKWebView（不限制森林 URL），
+// 因为轮跳时当前页可能是农场/庄园页。
+- (void)executeLoopPushScriptOnWebView:(NSString *)js {
+    if (!js.length) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            SEL evalSel = @selector(evaluateJavaScript:completionHandler:);
+            NSMutableArray *targets = [NSMutableArray array];
+            NSArray *windows = [UIApplication sharedApplication].windows;
+            for (UIWindow *win in windows) {
+                if (!win || win.hidden || win.alpha < 0.01) continue;
+                NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+                while (stack.count > 0) {
+                    UIView *v = stack.lastObject;
+                    [stack removeLastObject];
+                    if (!v.hidden && v.alpha > 0.01 && [v respondsToSelector:evalSel]) {
+                        [targets addObject:v];
+                    }
+                    [stack addObjectsFromArray:v.subviews];
+                }
+            }
+            for (id target in targets) {
+                @try {
+                    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(target, evalSel, js, nil);
+                } @catch (NSException *e) {}
+            }
+        } @catch (NSException *e) {}
+    });
+}
+
 - (void)claimAllVisibleRewardTaskRewardsOnWebView {
     // 纯静默 RPC 驱动，彻底禁用 DOM 模拟点击，从根本上消除页面跳转与外链循环风险
 }

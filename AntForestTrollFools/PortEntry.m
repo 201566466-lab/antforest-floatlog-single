@@ -20,6 +20,14 @@ static BOOL hookMethod(Class cls, SEL selector, IMP replacement, IMP *original);
 static void tryAutoCollectWaterGift(void);
 static void reportWaterGiftTapResult(void);
 
+// 自动页面轮跳（v3.4）前向声明
+static void afLoopOnPageAppear(NSURL *url);       // 页面出现时通知调度器
+static void afLoopNotifyTaskIdle(void);           // 任务队列空闲时通知调度器
+static void afLoopStart(void);                    // 启动轮跳
+static void afLoopStop(void);                     // 停止轮跳
+static void afLoopGoToPage(NSInteger idx);        // 跳到指定索引页面
+static void afLoopStartStopWithRoundDone(void);   // 一圈完成停止
+
 static void portInstallMarker(id self, SEL _cmd) {}
 static NSInteger const AntForestButtonTag = 941204;
 static NSString * const AntForestButtonXKey = @"AntForestButtonX";
@@ -53,6 +61,139 @@ static BOOL isEnergyRain(NSURL *url, id controller) {
         }
     }
     return NO;
+}
+
+#pragma mark - 自动页面轮跳调度器（v3.4）
+// 森林 → 农场 → 庄园 顺序自动跳转；到达目标页后等任务队列完成（或超时）再跳下一个；一圈结束自动停止。
+// 只有 manager.enableAutoPageLoop 开启时才工作；所有跳转均为支付宝端内 H5，禁用外链。
+
+static NSInteger afLoopIdx = -1;                 // 当前目标页索引，-1 表示未在轮跳
+static BOOL afLoopActive = NO;                   // 调度器是否运行中
+static NSTimeInterval afLoopPageArriveAt = 0;    // 当前页到达时间
+static NSTimer *afLoopWatchdog = nil;            // 当前页看门狗（完成/超时检测）
+static NSTimer *afLoopJumpTimer = nil;           // 延迟跳转定时器
+static NSInteger const afLoopPageCount = 3;
+static NSTimeInterval const afLoopPageTimeout = 75.0;   // 单页最长停留（秒），防卡死
+static NSTimeInterval const afLoopIdleDelay = 3.0;      // 检测空闲后延迟几秒再跳，给任务收尾
+
+// 目标页定义：名称 + 端内 H5 URL + URL 识别关键字
+static NSDictionary *afLoopPageAt(NSInteger idx) {
+    NSArray *pages = @[
+        @{ @"name": @"蚂蚁森林", @"url": @"https://render.alipay.com/p/yuyan/180020010001247580/home.html", @"key": @"180020010001247580" },
+        @{ @"name": @"芭芭农场", @"url": @"https://render.alipay.com/p/yuyan/180020010001263018/game.html?caprMode=sync", @"key": @"180020010001263018" },
+        @{ @"name": @"蚂蚁庄园", @"url": @"https://66666674.h5app.alipay.com/www/index.html", @"key": @"66666674" },
+    ];
+    if (idx < 0 || idx >= (NSInteger)pages.count) return nil;
+    return pages[idx];
+}
+
+// 判断 url 是否为指定索引的目标页
+static BOOL afLoopIsPageURL(NSURL *url, NSInteger idx) {
+    if (!url || idx < 0 || idx >= afLoopPageCount) return NO;
+    NSDictionary *p = afLoopPageAt(idx);
+    NSString *str = url.absoluteString.lowercaseString ?: @"";
+    return [str containsString:[p[@"key"] lowercaseString]];
+}
+
+static void afLoopCancelTimers(void) {
+    if (afLoopWatchdog) { [afLoopWatchdog invalidate]; afLoopWatchdog = nil; }
+    if (afLoopJumpTimer) { [afLoopJumpTimer invalidate]; afLoopJumpTimer = nil; }
+}
+
+static void afLoopClearState(BOOL stopped) {
+    afLoopCancelTimers();
+    afLoopPageArriveAt = 0;
+    if (stopped) {
+        afLoopActive = NO;
+        afLoopIdx = -1;
+    }
+}
+
+// 跳转到指定索引的页面
+static void afLoopGoToPage(NSInteger idx) {
+    NSDictionary *p = afLoopPageAt(idx);
+    if (!p) { afLoopStartStopWithRoundDone(); return; }
+    afLoopIdx = idx;
+    AntForestManager *m = [AntForestManager sharedInstance];
+    m.loopCurrentPage = p[@"name"];
+    m.loopStatus = [NSString stringWithFormat:@"轮跳 %ld/%ld → %@", (long)(idx + 1), (long)afLoopPageCount, p[@"name"]];
+    [m recordStage:[NSString stringWithFormat:@"自动轮跳：%@", m.loopStatus]];
+    [m loopPushPageWithURL:p[@"url"] pageName:p[@"name"]];
+    afLoopPageArriveAt = [[NSDate date] timeIntervalSince1970];
+    // 看门狗：每 2 秒检查一次任务是否完成/超时
+    if (afLoopWatchdog) { [afLoopWatchdog invalidate]; afLoopWatchdog = nil; }
+    __weak AntForestManager *wm = m;
+    afLoopWatchdog = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t) {
+        if (!afLoopActive || !wm.enableAutoPageLoop) { afLoopStop(); return; }
+        NSTimeInterval stayed = [[NSDate date] timeIntervalSince1970] - afLoopPageArriveAt;
+        // 最短停留 8 秒：防止刚进页面任务还没来得及调度就被误判为"已完成"
+        if (stayed < 8.0) return;
+        BOOL running = wm.floatTaskRunning;
+        NSString *prog = wm.floatTaskProgress ?: @"";
+        BOOL finished = (!running && ([prog containsString:@"本轮已完成"] || [prog containsString:@"空闲"] || prog.length == 0));
+        BOOL timeout = stayed >= afLoopPageTimeout;
+        if (finished || timeout) {
+            [afLoopWatchdog invalidate]; afLoopWatchdog = nil;
+            if (timeout && !finished) {
+                [wm recordStage:[NSString stringWithFormat:@"自动轮跳：%@ 停留超时(%.0fs)，强制进入下一页", p[@"name"], stayed]];
+            }
+            if (afLoopJumpTimer) [afLoopJumpTimer invalidate];
+            afLoopJumpTimer = [NSTimer scheduledTimerWithTimeInterval:afLoopIdleDelay repeats:NO block:^(NSTimer *t2) {
+                if (!afLoopActive) return;
+                NSInteger next = afLoopIdx + 1;
+                if (next >= afLoopPageCount) {
+                    afLoopStartStopWithRoundDone();
+                } else {
+                    afLoopGoToPage(next);
+                }
+            }];
+        }
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:afLoopWatchdog forMode:NSRunLoopCommonModes];
+}
+
+// 一圈完成：停止并置状态
+static void afLoopStartStopWithRoundDone(void) {
+    AntForestManager *m = [AntForestManager sharedInstance];
+    m.loopRound = m.loopRound + 1;
+    m.loopStatus = [NSString stringWithFormat:@"本轮完成 ✓ 共 %ld 圈", (long)m.loopRound];
+    [m recordStage:[NSString stringWithFormat:@"自动轮跳：本轮三页已完成（第 %ld 圈），自动停止", (long)m.loopRound]];
+    afLoopClearState(YES);
+}
+
+// 启动轮跳（从森林页开始）
+static void afLoopStart(void) {
+    AntForestManager *m = [AntForestManager sharedInstance];
+    if (!m.enableAutoPageLoop || afLoopActive) return;
+    afLoopActive = YES;
+    afLoopIdx = -1;
+    [m recordStage:@"自动轮跳：启动，从蚂蚁森林开始"];
+    afLoopGoToPage(0);
+}
+
+// 停止轮跳
+static void afLoopStop(void) {
+    AntForestManager *m = [AntForestManager sharedInstance];
+    afLoopClearState(YES);
+    m.loopCurrentPage = @"";
+    m.loopStatus = @"已停止";
+    [m recordStage:@"自动轮跳：已停止"];
+}
+
+// 页面出现时通知调度器：如果到达的是当前目标页，重置到达时间（防止 push 后页面加载慢误判超时）
+static void afLoopOnPageAppear(NSURL *url) {
+    if (!afLoopActive || afLoopIdx < 0) return;
+    if (afLoopIsPageURL(url, afLoopIdx)) {
+        afLoopPageArriveAt = [[NSDate date] timeIntervalSince1970];
+        AntForestManager *m = [AntForestManager sharedInstance];
+        m.loopStatus = [NSString stringWithFormat:@"在 %@ 做任务…", m.loopCurrentPage ?: @""];
+    }
+}
+
+// 任务队列空闲时通知（供外部主动调用，加速进入下一页）
+static void afLoopNotifyTaskIdle(void) {
+    if (!afLoopActive || afLoopIdx < 0) return;
+    // 看门狗会自行检测到空闲，这里仅记录，避免重复触发
 }
 
 static BOOL isEnergyRainURL(NSURL *url) {
@@ -1556,7 +1697,10 @@ static void installEarnEnergyCollector(id controller) {
     UIButton *patrolNew = [self settingsButtonWithTitle:@"新版保护地（大富翁）" detail:@"手动进入保护地后自动完成更多巡护步数任务" icon:@"dice.fill" action:nil];
     UISwitch *patrolNewSwitch = [[UISwitch alloc] init]; patrolNewSwitch.on = AntForestManager.sharedInstance.enableAutoPatrolNew; patrolNewSwitch.translatesAutoresizingMaskIntoConstraints = NO; [patrolNewSwitch addTarget:self action:@selector(toggleAutoPatrolNew:) forControlEvents:UIControlEventValueChanged]; [patrolNew addSubview:patrolNewSwitch];
     
-    [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:farmTasks]; [contentView addSubview:manorTasks]; [contentView addSubview:patrolNew];
+    UIButton *pageLoop = [self settingsButtonWithTitle:@"自动页面轮跳（实验）" detail:@"开启后自动依次跳转 森林→农场→庄园 做任务，一圈后停止；期间会切换支付宝页面。" icon:@"arrow.triangle.2.circlepath" action:nil];
+    UISwitch *pageLoopSwitch = [[UISwitch alloc] init]; pageLoopSwitch.on = AntForestManager.sharedInstance.enableAutoPageLoop; pageLoopSwitch.translatesAutoresizingMaskIntoConstraints = NO; [pageLoopSwitch addTarget:self action:@selector(toggleAutoPageLoop:) forControlEvents:UIControlEventValueChanged]; [pageLoop addSubview:pageLoopSwitch];
+    
+    [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:farmTasks]; [contentView addSubview:manorTasks]; [contentView addSubview:patrolNew]; [contentView addSubview:pageLoop];
     [NSLayoutConstraint activateConstraints:@[
         [contentView.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor],
         [contentView.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor],
@@ -1576,7 +1720,8 @@ static void installEarnEnergyCollector(id controller) {
         [farmTasks.topAnchor constraintEqualToAnchor:aiFish.bottomAnchor constant:12], [farmTasks.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [farmTasks.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [farmTasks.heightAnchor constraintEqualToConstant:70],
         [manorTasks.topAnchor constraintEqualToAnchor:farmTasks.bottomAnchor constant:12], [manorTasks.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [manorTasks.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [manorTasks.heightAnchor constraintEqualToConstant:70],
         [patrolNew.topAnchor constraintEqualToAnchor:manorTasks.bottomAnchor constant:12], [patrolNew.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [patrolNew.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [patrolNew.heightAnchor constraintEqualToConstant:70],
-        [patrolNew.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-24],
+        [pageLoop.topAnchor constraintEqualToAnchor:patrolNew.bottomAnchor constant:12], [pageLoop.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [pageLoop.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [pageLoop.heightAnchor constraintEqualToConstant:70],
+        [pageLoop.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-24],
         
         [reviveSwitch.trailingAnchor constraintEqualToAnchor:revive.trailingAnchor constant:-18], [reviveSwitch.centerYAnchor constraintEqualToAnchor:revive.centerYAnchor],
         [earnSwitch.trailingAnchor constraintEqualToAnchor:earn.trailingAnchor constant:-18], [earnSwitch.centerYAnchor constraintEqualToAnchor:earn.centerYAnchor],
@@ -1587,6 +1732,7 @@ static void installEarnEnergyCollector(id controller) {
         [farmTasksSwitch.trailingAnchor constraintEqualToAnchor:farmTasks.trailingAnchor constant:-18], [farmTasksSwitch.centerYAnchor constraintEqualToAnchor:farmTasks.centerYAnchor],
         [manorTasksSwitch.trailingAnchor constraintEqualToAnchor:manorTasks.trailingAnchor constant:-18], [manorTasksSwitch.centerYAnchor constraintEqualToAnchor:manorTasks.centerYAnchor],
         [patrolNewSwitch.trailingAnchor constraintEqualToAnchor:patrolNew.trailingAnchor constant:-18], [patrolNewSwitch.centerYAnchor constraintEqualToAnchor:patrolNew.centerYAnchor],
+        [pageLoopSwitch.trailingAnchor constraintEqualToAnchor:pageLoop.trailingAnchor constant:-18], [pageLoopSwitch.centerYAnchor constraintEqualToAnchor:pageLoop.centerYAnchor],
     ]];
 }
 
@@ -1663,6 +1809,21 @@ static void installEarnEnergyCollector(id controller) {
 - (void)toggleAutoFarmTasks:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoFarmTasks = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoFarmTasks"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"芭芭农场 · 做任务集肥料已%@", sender.on ? @"开启" : @"关闭"]]; }
 - (void)toggleAutoManor:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoManor = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoManor"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"蚂蚁庄园 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
 - (void)toggleAutoPatrolNew:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoPatrolNew = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoPatrolNew"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"新版保护地（大富翁） · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoPageLoop:(UISwitch *)sender {
+    AntForestManager *m = AntForestManager.sharedInstance;
+    m.enableAutoPageLoop = sender.on;
+    [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoPageLoop"];
+    if (sender.on) {
+        m.loopStatus = @"准备启动";
+        [m recordStage:@"自动页面轮跳 · 已开启（2 秒后从森林开始）"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            afLoopStart();
+        });
+    } else {
+        afLoopStop();
+        [m recordStage:@"自动页面轮跳 · 已关闭"];
+    }
+}
 - (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
 
 @end
@@ -2432,6 +2593,18 @@ static void initializeManager(void) {
         probeAndRestoreForestBridge();
     };
     probeAndRestoreForestBridge();
+    // v3.4 自动轮跳：读取开关；农场专版下默认关闭（专版专注农场，不做跨页轮跳）
+#ifdef AF_FARM_ONLY
+    manager.enableAutoPageLoop = NO;
+#else
+    manager.enableAutoPageLoop = [defaults objectForKey:@"enableAutoPageLoop"] ? [defaults boolForKey:@"enableAutoPageLoop"] : NO;
+#endif
+    if (manager.enableAutoPageLoop) {
+        manager.loopStatus = @"准备启动";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            afLoopStart();
+        });
+    }
 #ifdef AF_FARM_ONLY
     // ===== 农场专版：编译期强制隔离 —— 只保留「收能量 + 芭芭农场」，其余任务模块全部关闭 =====
     // 所有任务判断点都读 manager 的这些开关属性，这里覆盖一次即全局生效。
@@ -2487,6 +2660,8 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
     originalViewDidAppear(self, _cmd, animated);
     [[AFStepSimulator shared] installAvailableHooks];
     NSURL *url = urlFromController(self);
+    // v3.4 自动轮跳：页面出现时通知调度器（重置到达时间，防加载慢误判超时）
+    afLoopOnPageAppear(url);
     
     // 静默外链任务（如淘宝签到星链唤端中间页）：在真实端内容器全透明静默加载，并在完成鉴权归因后自动无感关闭
     NSTimeInterval lastTrigger = [AntForestManager sharedInstance].lastSilentTaskTransitTimestamp;

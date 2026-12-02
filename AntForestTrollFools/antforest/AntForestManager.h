@@ -47,6 +47,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property(atomic) NSInteger todayFarmTaskDone;         // 芭芭农场 今日任务完成数
 @property(atomic) NSInteger todayTaskDone;             // 今日各模块领奖总次数
 
+// ── 自动轮跳（v3.4）────────────────────────────
+@property(assign, nonatomic) BOOL enableAutoPageLoop;        // 自动页面轮跳总开关
+@property(atomic, copy) NSString *loopCurrentPage;           // 当前轮跳页面名（森林/农场/庄园）
+@property(atomic, copy) NSString *loopStatus;                // 轮跳状态描述（供悬浮窗显示）
+@property(assign, nonatomic) NSInteger loopRound;            // 已完成的轮跳圈数
+
 @property (nonatomic, strong) NSTimer *autoCollectTimer; //后台任务定时器
 @property(nonatomic, copy, nullable) NSString *lastCleanedOceanUserId;
 @property (nonatomic, strong) NSTimer *scheduledCollectTimer;
