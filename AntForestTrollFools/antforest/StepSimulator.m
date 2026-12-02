@@ -7,6 +7,7 @@ static NSString * const AFStepSimulatorEnabledKey = @"afStepSimulatorEnabled";
 static NSString * const AFStepSimulatorMinKey = @"afStepSimulatorMin";
 static NSString * const AFStepSimulatorMaxKey = @"afStepSimulatorMax";
 static NSString * const AFStepSimulatorModeKey = @"afStepSimulatorMode";
+static NSString * const AFStepSimulatorModifiedDateKey = @"afStepSimulatorModifiedDate";
 
 static const uint32_t AFStepSimulatorFNVOffset = 2166136261u;
 static const uint32_t AFStepSimulatorFNVPrime = 16777619u;
@@ -21,6 +22,14 @@ static id (*originalHKStatisticsSumQuantity)(id, SEL);
 @end
 
 static void stepSimulatorHookMarker(id self, SEL _cmd) {}
+
+static NSString *AFStepTodayString(void) {
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    f.dateFormat = @"yyyy-MM-dd";
+    f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    f.timeZone = NSTimeZone.localTimeZone;
+    return [f stringFromDate:NSDate.date];
+}
 
 static NSInteger AFStepSimulatorValue(NSInteger realStep) {
     return [[AFStepSimulator shared] simulatedStepForRealStep:realStep];
@@ -159,6 +168,14 @@ static id stepSimulatorHKStatisticsSumQuantity(id self, SEL _cmd) {
 - (void)reportReadFrom:(NSString *)api realStep:(NSInteger)realStep simulatedStep:(NSInteger)simulatedStep {
     if (!self.enabled) return;
     @synchronized (self) {
+        // 今日实际发生过步数篡改就打标（跨天自动失效），供悬浮窗显示"今日已修改"
+        if (realStep != simulatedStep) {
+            NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+            NSString *td = AFStepTodayString();
+            if (![[d stringForKey:AFStepSimulatorModifiedDateKey] isEqualToString:td]) {
+                [d setObject:td forKey:AFStepSimulatorModifiedDateKey];
+            }
+        }
         if ([self.reportedAPIs containsObject:api]) return;
         [self.reportedAPIs addObject:api];
         NSLog(@"[AntForestStepSim] hit %@ real=%ld simulated=%ld", api, (long)realStep, (long)simulatedStep);
@@ -166,6 +183,11 @@ static id stepSimulatorHKStatisticsSumQuantity(id self, SEL _cmd) {
             [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"步数模拟 · 真实 %ld 步 → 模拟 %ld 步", (long)realStep, (long)simulatedStep]];
         }
     }
+}
+
+- (BOOL)todayModified {
+    NSString *td = AFStepTodayString();
+    return [[NSUserDefaults.standardUserDefaults stringForKey:AFStepSimulatorModifiedDateKey] isEqualToString:td];
 }
 
 - (NSString *)hookStatusText {

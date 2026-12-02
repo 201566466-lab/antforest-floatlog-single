@@ -2057,8 +2057,20 @@ static NSString *sFertDate = nil;
 static NSMutableSet<NSString *> *sFertCountedKeys = nil;
 // v3.2 今日成果总览：各模块领奖次数（按 taskKey 去重、跨天清零）
 static NSMutableSet<NSString *> *sTaskCountedKeys = nil;
+// v3.3：分项计数独立去重，避免"合计"先占用 key 导致农场/寻宝/摸鱼项数计不到
+static NSMutableSet<NSString *> *sTaskModuleCountedKeys = nil;
 
-// 今日成果总览：记录一次任务领奖（moduleTag 决定计入哪个计数器），按 taskKey 去重
+// v3.3：统一规范化任务 key——领奖回包(resolvedKey)与任务列表(taskKey)格式可能不同
+// （大小写、空格、数字 NSNumber 描述），统一大写+去空白，确保两条路径能互相去重。
+static NSString *AFFarmNormalizeKey(NSString *key) {
+    if (key.length == 0) return key;
+    NSString *s = [[key uppercaseString] stringByReplacingOccurrencesOfString:@" " withString:@""];
+    return [s stringByReplacingOccurrencesOfString:@"\n" withString:@""];
+}
+
+// 今日成果总览：记录一次任务领奖（moduleTag 决定计入哪个计数器）。
+// 合计与分项分别去重：同一任务即使先被判成"领奖励"占用了合计名额，
+// 之后被正确识别为农场时，农场分项仍可 +1。
 static void AFFarmAddTaskDone(AntForestManager *manager, NSString *moduleTag, NSString *taskKey) {
     if (!manager || taskKey.length == 0) return;
     NSString *td = getCurrentDateString();
@@ -2066,24 +2078,44 @@ static void AFFarmAddTaskDone(AntForestManager *manager, NSString *moduleTag, NS
     if (![sTaskCountDate isEqualToString:td]) {
         sTaskCountDate = td;
         sTaskCountedKeys = [NSMutableSet set];
+        sTaskModuleCountedKeys = [NSMutableSet set];
         manager.todayLotteryDone = 0;
         manager.todayAIFishDone = 0;
         manager.todayFarmTaskDone = 0;
         manager.todayTaskDone = 0;
     }
     if (!sTaskCountedKeys) sTaskCountedKeys = [NSMutableSet set];
-    BOOL added = NO;
+    if (!sTaskModuleCountedKeys) sTaskModuleCountedKeys = [NSMutableSet set];
+    NSString *key = AFFarmNormalizeKey(taskKey);
+
+    // 合计：按任务去重
+    BOOL countedTotal = NO;
     @synchronized(sTaskCountedKeys) {
-        if (![sTaskCountedKeys containsObject:taskKey]) {
-            [sTaskCountedKeys addObject:taskKey];
-            added = YES;
+        if (![sTaskCountedKeys containsObject:key]) {
+            [sTaskCountedKeys addObject:key];
+            countedTotal = YES;
         }
     }
-    if (!added) return;
-    manager.todayTaskDone = manager.todayTaskDone + 1;
-    if ([moduleTag isEqualToString:@"森林寻宝"]) manager.todayLotteryDone = manager.todayLotteryDone + 1;
-    else if ([moduleTag isEqualToString:@"AI摸鱼"]) manager.todayAIFishDone = manager.todayAIFishDone + 1;
-    else if ([moduleTag isEqualToString:@"芭芭农场"]) manager.todayFarmTaskDone = manager.todayFarmTaskDone + 1;
+    if (countedTotal) manager.todayTaskDone = manager.todayTaskDone + 1;
+
+    // 分项：按 "模块:任务" 独立去重
+    NSString *module = nil;
+    if ([moduleTag isEqualToString:@"森林寻宝"]) module = @"lottery";
+    else if ([moduleTag isEqualToString:@"AI摸鱼"]) module = @"aifish";
+    else if ([moduleTag isEqualToString:@"芭芭农场"]) module = @"farm";
+    if (!module) return;
+    NSString *moduleKey = [NSString stringWithFormat:@"%@:%@", module, key];
+    BOOL countedModule = NO;
+    @synchronized(sTaskModuleCountedKeys) {
+        if (![sTaskModuleCountedKeys containsObject:moduleKey]) {
+            [sTaskModuleCountedKeys addObject:moduleKey];
+            countedModule = YES;
+        }
+    }
+    if (!countedModule) return;
+    if ([module isEqualToString:@"lottery"]) manager.todayLotteryDone = manager.todayLotteryDone + 1;
+    else if ([module isEqualToString:@"aifish"]) manager.todayAIFishDone = manager.todayAIFishDone + 1;
+    else if ([module isEqualToString:@"farm"]) manager.todayFarmTaskDone = manager.todayFarmTaskDone + 1;
 }
 
 // 解析奖励数：NSNumber 直接取；NSString 用扫描器提取第一个整数（"50肥"→50、"50-100"→50）
@@ -2107,10 +2139,11 @@ static NSInteger AFFarmAddFertilizer(AntForestManager *manager, NSString *taskKe
         manager.todayFertilizer = 0;
     }
     if (!sFertCountedKeys) sFertCountedKeys = [NSMutableSet set];
+    NSString *key = AFFarmNormalizeKey(taskKey);
     BOOL added = NO;
     @synchronized(sFertCountedKeys) {
-        if (![sFertCountedKeys containsObject:taskKey]) {
-            [sFertCountedKeys addObject:taskKey];
+        if (![sFertCountedKeys containsObject:key]) {
+            [sFertCountedKeys addObject:key];
             added = YES;
         }
     }

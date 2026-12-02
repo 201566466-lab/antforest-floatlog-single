@@ -11,6 +11,7 @@ typedef NS_ENUM(NSInteger, AFStepSimulatorMode) {
 @property (nonatomic, readonly) NSInteger minStep;
 @property (nonatomic, readonly) NSInteger maxStep;
 @property (nonatomic, readonly) AFStepSimulatorMode mode;
+@property (nonatomic, readonly) BOOL todayModified;   // 今日是否已实际改写步数（跨天自动失效）
 
 + (instancetype)shared;
 - (void)updateEnabled:(BOOL)enabled minStep:(NSInteger)minStep maxStep:(NSInteger)maxStep mode:(AFStepSimulatorMode)mode;

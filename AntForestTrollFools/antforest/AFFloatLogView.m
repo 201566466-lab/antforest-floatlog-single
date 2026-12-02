@@ -32,9 +32,9 @@ static CGFloat const kEdge      = 10.0;
 static CGFloat const kHandleS   = 22.0;                      // 右下角调整手柄边长
 static CGFloat const kTitleH    = 50.0;                      // 标题栏
 static CGFloat const kStatsH    = 42.0;                      // 统计栏（今日/累计能量）
-static CGFloat const kOverviewH = 88.0;                      // 今日成果总览（v3.2，3 行）
+static CGFloat const kOverviewH = 62.0;                      // 今日成果总览（v3.3，2 行 × 3 列网格）
 static CGFloat const kProgH     = 40.0;                      // 进度栏
-static CGFloat const kHeaderH   = 220.0;                     // 50 + 42 + 88 + 40
+static CGFloat const kHeaderH   = 194.0;                     // 50 + 42 + 62 + 40
 
 #pragma mark - 右下角调整手柄（画三条斜线做握柄纹理）
 
@@ -75,10 +75,13 @@ static CGFloat const kHeaderH   = 220.0;                     // 50 + 42 + 88 + 4
 @property (nonatomic, strong) UIView *progBar;               // v3 进度栏
 @property (nonatomic, strong) UILabel *progLabel;            // 进度文字
 @property (nonatomic, strong) UIView *progFill;              // 进度条填充
-@property (nonatomic, strong) UIView *overviewBar;            // v3.2 今日成果总览
-@property (nonatomic, strong) UILabel *overviewL1;            // 肥料 / 步数
-@property (nonatomic, strong) UILabel *overviewL2;            // 寻宝 / 摸鱼
-@property (nonatomic, strong) UILabel *overviewL3;            // 农场任务 / 累计任务
+@property (nonatomic, strong) UIView *overviewBar;            // v3.3 今日成果总览（2 行 × 3 列）
+@property (nonatomic, strong) UILabel *ovFert;                // 肥料
+@property (nonatomic, strong) UILabel *ovTreasure;            // 森林寻宝
+@property (nonatomic, strong) UILabel *ovFish;                // AI摸鱼
+@property (nonatomic, strong) UILabel *ovFarm;                // 农场任务
+@property (nonatomic, strong) UILabel *ovStep;                // 步数今日是否修改
+@property (nonatomic, strong) UILabel *ovTotal;               // 合计任务次数
 @property (nonatomic, strong) UILabel *fertBadge;            // 今日肥料（进度栏内）
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UIView *collapsedChip;
@@ -196,7 +199,7 @@ static CGFloat const kHeaderH   = 220.0;                     // 50 + 42 + 88 + 4
     [stats addSubview:total];
     self.totalBadge = total;
 
-    // 今日成果总览（v3.2）：3 行，frame 布局避免与现有 autolayout 冲突
+    // 今日成果总览（v3.3）：2 行 × 3 列网格，一排 3 个，高度更小
     CGFloat ovY = kTitleH + kStatsH;
     UIView *overview = [[UIView alloc] initWithFrame:CGRectMake(0, ovY, self.expandedW, kOverviewH)];
     overview.backgroundColor = [UIColor colorWithRed:0.95 green:0.97 blue:0.94 alpha:1.0];
@@ -205,24 +208,47 @@ static CGFloat const kHeaderH   = 220.0;                     // 50 + 42 + 88 + 4
     [card addSubview:overview];
     self.overviewBar = overview;
 
-    CGFloat rowH = kOverviewH / 3.0;
-    UILabel *l1 = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, self.expandedW - 28, rowH)];
-    l1.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
-    l1.textColor = [UIColor colorWithRed:0.45 green:0.28 blue:0.06 alpha:1.0];
-    l1.text = @"🌱 肥料 0　🚶 步数 关";
-    [overview addSubview:l1]; self.overviewL1 = l1;
+    // 两列分隔线
+    CGFloat cellW = self.expandedW / 3.0;
+    CGFloat rowH = kOverviewH / 2.0;
+    for (int c = 1; c < 3; c++) {
+        UIView *vline = [[UIView alloc] initWithFrame:CGRectMake(cellW * c, 6, 0.5, kOverviewH - 12)];
+        vline.backgroundColor = [UIColor colorWithRed:0.82 green:0.88 blue:0.83 alpha:1.0];
+        vline.tag = 900 + c;
+        [overview addSubview:vline];
+    }
+    UIView *hline = [[UIView alloc] initWithFrame:CGRectMake(8, rowH, self.expandedW - 16, 0.5)];
+    hline.backgroundColor = [UIColor colorWithRed:0.82 green:0.88 blue:0.83 alpha:1.0];
+    hline.tag = 999;
+    [overview addSubview:hline];
 
-    UILabel *l2 = [[UILabel alloc] initWithFrame:CGRectMake(14, rowH, self.expandedW - 28, rowH)];
-    l2.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
-    l2.textColor = [UIColor colorWithRed:0.06 green:0.32 blue:0.18 alpha:1.0];
-    l2.text = @"🎁 寻宝 0　🐟 摸鱼 0";
-    [overview addSubview:l2]; self.overviewL2 = l2;
-
-    UILabel *l3 = [[UILabel alloc] initWithFrame:CGRectMake(14, rowH * 2, self.expandedW - 28, rowH)];
-    l3.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
-    l3.textColor = [UIColor colorWithRed:0.06 green:0.32 blue:0.18 alpha:1.0];
-    l3.text = @"🌾 农场 0 项　✅ 合计 0 次";
-    [overview addSubview:l3]; self.overviewL3 = l3;
+    // 每格：上行小标题 + 下行数值（两行 label）
+    UILabel *(^makeCell)(NSInteger, NSString *, NSString *) = ^UILabel *(NSInteger idx, NSString *title, NSString *value) {
+        NSInteger col = idx % 3, row = idx / 3;
+        UILabel *cell = [[UILabel alloc] initWithFrame:CGRectMake(cellW * col + 2, rowH * row, cellW - 4, rowH)];
+        cell.numberOfLines = 2;
+        cell.textAlignment = NSTextAlignmentCenter;
+        NSString *text = [NSString stringWithFormat:@"%@\n%@", title, value];
+        UIColor *main = [UIColor colorWithRed:0.06 green:0.32 blue:0.18 alpha:1.0];
+        NSMutableAttributedString *as = [[NSMutableAttributedString alloc] initWithString:text];
+        [as addAttribute:NSFontAttributeName value:[UIFont systemFontOfSize:9 weight:UIFontWeightRegular] range:NSMakeRange(0, title.length)];
+        [as addAttribute:NSForegroundColorAttributeName value:[UIColor colorWithRed:0.40 green:0.50 blue:0.43 alpha:1.0] range:NSMakeRange(0, title.length)];
+        [as addAttribute:NSFontAttributeName value:[UIFont systemFontOfSize:12 weight:UIFontWeightBold] range:NSMakeRange(title.length + 1, value.length)];
+        [as addAttribute:NSForegroundColorAttributeName value:main range:NSMakeRange(title.length + 1, value.length)];
+        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+        ps.alignment = NSTextAlignmentCenter;
+        [as addAttribute:NSParagraphStyleAttributeName value:ps range:NSMakeRange(0, as.length)];
+        cell.attributedText = as;
+        [overview addSubview:cell];
+        return cell;
+    };
+    // 位置：0肥料 1寻宝 2摸鱼 / 3农场 4步数 5合计
+    self.ovFert     = makeCell(0, @"肥料", @"0");
+    self.ovTreasure = makeCell(1, @"寻宝", @"0");
+    self.ovFish     = makeCell(2, @"摸鱼", @"0");
+    self.ovFarm     = makeCell(3, @"农场", @"0");
+    self.ovStep     = makeCell(4, @"步数", @"未修改");
+    self.ovTotal    = makeCell(5, @"合计", @"0");
 
     // 进度栏（v3）
     UIView *prog = [[UIView alloc] initWithFrame:CGRectMake(0, kTitleH + kStatsH + kOverviewH, self.expandedW, kProgH)];
@@ -353,10 +379,20 @@ static CGFloat const kHeaderH   = 220.0;                     // 50 + 42 + 88 + 4
     CGRect tb = self.titleBar.frame; tb.size.width = self.expandedW; self.titleBar.frame = tb;
     CGRect sb = self.statsBar.frame; sb.size.width = self.expandedW; self.statsBar.frame = sb;
     CGRect ob = self.overviewBar.frame; ob.size.width = self.expandedW; self.overviewBar.frame = ob;
-    CGFloat rowH = kOverviewH / 3.0;
-    self.overviewL1.frame = CGRectMake(14, 0, self.expandedW - 28, rowH);
-    self.overviewL2.frame = CGRectMake(14, rowH, self.expandedW - 28, rowH);
-    self.overviewL3.frame = CGRectMake(14, rowH * 2, self.expandedW - 28, rowH);
+    // v3.3 总览 2×3 网格：重排 6 格与分隔线
+    CGFloat cellW = self.expandedW / 3.0;
+    CGFloat rowH = kOverviewH / 2.0;
+    NSArray<UILabel *> *cells = @[self.ovFert, self.ovTreasure, self.ovFish, self.ovFarm, self.ovStep, self.ovTotal];
+    for (NSInteger i = 0; i < cells.count; i++) {
+        NSInteger col = i % 3, row = i / 3;
+        cells[i].frame = CGRectMake(cellW * col + 2, rowH * row, cellW - 4, rowH);
+    }
+    for (int c = 1; c < 3; c++) {
+        UIView *vline = [self.overviewBar viewWithTag:900 + c];
+        vline.frame = CGRectMake(cellW * c, 6, 0.5, kOverviewH - 12);
+    }
+    UIView *hline = [self.overviewBar viewWithTag:999];
+    hline.frame = CGRectMake(8, rowH, self.expandedW - 16, 0.5);
     CGRect pb = self.progBar.frame; pb.size.width = self.expandedW; self.progBar.frame = pb;
     self.tableView.frame = CGRectMake(0, kHeaderH, self.expandedW, self.expandedH - kHeaderH);
     self.resizeHandle.frame = CGRectMake(self.expandedW - kHandleS - 4, self.expandedH - kHandleS - 4, kHandleS, kHandleS);
@@ -402,16 +438,28 @@ static CGFloat const kHeaderH   = 220.0;                     // 50 + 42 + 88 + 4
         NSInteger fert = manager.todayFertilizer;
         self.fertBadge.text = fert > 0 ? [NSString stringWithFormat:@"今日肥料 %ld", (long)fert] : @"肥料 0";
 
-        // ── v3.2 今日成果总览 ──
+        // ── v3.3 今日成果总览（2 行 × 3 列）──
         AFStepSimulator *step = AFStepSimulator.shared;
-        NSString *stepText = step.enabled
-            ? [NSString stringWithFormat:@"步数 开 %ld-%ld", (long)step.minStep, (long)step.maxStep]
-            : @"步数 关";
-        self.overviewL1.text = [NSString stringWithFormat:@"🌱 肥料 %ld　🚶 %@", (long)fert, stepText];
-        self.overviewL2.text = [NSString stringWithFormat:@"🎁 寻宝 %ld　🐟 摸鱼 %ld",
-                                (long)manager.todayLotteryDone, (long)manager.todayAIFishDone];
-        self.overviewL3.text = [NSString stringWithFormat:@"🌾 农场 %ld 项　✅ 合计 %ld 次",
-                                (long)manager.todayFarmTaskDone, (long)manager.todayTaskDone];
+        NSString *stepValue = step.todayModified ? @"已修改" : @"未修改";
+        void (^setCell)(UILabel *, NSString *, NSString *) = ^(UILabel *cell, NSString *title, NSString *value) {
+            NSString *text = [NSString stringWithFormat:@"%@\n%@", title, value];
+            UIColor *main = [UIColor colorWithRed:0.06 green:0.32 blue:0.18 alpha:1.0];
+            NSMutableAttributedString *as = [[NSMutableAttributedString alloc] initWithString:text];
+            [as addAttribute:NSFontAttributeName value:[UIFont systemFontOfSize:9 weight:UIFontWeightRegular] range:NSMakeRange(0, title.length)];
+            [as addAttribute:NSForegroundColorAttributeName value:[UIColor colorWithRed:0.40 green:0.50 blue:0.43 alpha:1.0] range:NSMakeRange(0, title.length)];
+            [as addAttribute:NSFontAttributeName value:[UIFont systemFontOfSize:12 weight:UIFontWeightBold] range:NSMakeRange(title.length + 1, value.length)];
+            [as addAttribute:NSForegroundColorAttributeName value:main range:NSMakeRange(title.length + 1, value.length)];
+            NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+            ps.alignment = NSTextAlignmentCenter;
+            [as addAttribute:NSParagraphStyleAttributeName value:ps range:NSMakeRange(0, as.length)];
+            cell.attributedText = as;
+        };
+        setCell(self.ovFert,     @"肥料", [NSString stringWithFormat:@"%ld", (long)fert]);
+        setCell(self.ovTreasure, @"寻宝", [NSString stringWithFormat:@"%ld", (long)manager.todayLotteryDone]);
+        setCell(self.ovFish,     @"摸鱼", [NSString stringWithFormat:@"%ld", (long)manager.todayAIFishDone]);
+        setCell(self.ovFarm,     @"农场", [NSString stringWithFormat:@"%ld 项", (long)manager.todayFarmTaskDone]);
+        setCell(self.ovStep,     @"步数", stepValue);
+        setCell(self.ovTotal,    @"合计", [NSString stringWithFormat:@"%ld 次", (long)manager.todayTaskDone]);
 
         self.chipLabel.text = [NSString stringWithFormat:@"收取 %lld g", today];
         [self.tableView reloadData];
