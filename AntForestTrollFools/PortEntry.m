@@ -2432,7 +2432,22 @@ static void initializeManager(void) {
         probeAndRestoreForestBridge();
     };
     probeAndRestoreForestBridge();
+#ifdef AF_FARM_ONLY
+    // ===== 农场专版：编译期强制隔离 —— 只保留「收能量 + 芭芭农场」，其余任务模块全部关闭 =====
+    // 所有任务判断点都读 manager 的这些开关属性，这里覆盖一次即全局生效。
+    manager.enableAutoRewardTasks  = NO;   // 领奖励 / 森林寻宝
+    manager.enableAutoAIFish       = NO;   // AI摸鱼
+    manager.enableAutoOceanTasks   = NO;   // 神奇海洋任务
+    manager.enableCleanOcean       = NO;   // 海洋清理
+    manager.enableAutoPatrol       = NO;   // 旧版保护地
+    manager.enableAutoPatrolNew    = NO;   // 新版保护地大富翁
+    manager.enableAutoManor        = NO;   // 蚂蚁庄园
+    manager.enableAutoFarmTasks    = YES;  // 芭芭农场（强制开）
+    // enableAutoCollect / enableSelfCollect 保留：收能量在森林页，与农场任务互不干扰
+    [manager recordStage:@"🌾 农场专版已启用：仅收能量+芭芭农场，已隔离寻宝/摸鱼/海洋/保护地/庄园"];
+#else
     [manager recordStage:[NSString stringWithFormat:@"诊断 · 初始化：自动=%d，循环=%d", manager.enableAutoCollect, manager.enableBackgroundLoop]];
+#endif
     if (manager.enableAutoCollect && manager.enableBackgroundLoop) [manager startAutoCollectTimerWithInterval:manager.collectInterval];
     if (manager.enableAutoCollect) [manager startScheduledCollectTimer];
     if (manager.enableAutoWater) [manager startScheduledWaterTimer];

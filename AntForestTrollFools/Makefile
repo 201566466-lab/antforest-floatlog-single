@@ -4,11 +4,19 @@ LIPO := $(shell xcrun --sdk iphoneos --find lipo)
 VERSION := v3.3.1
 TARGET := build/AntForestPort-$(VERSION).dylib
 IOS14_TARGET := build/AntForestPort-$(VERSION)-iOS14.dylib
+FARM_TARGET := build/AntForestFarmOnly-$(VERSION).dylib
+FARM_IOS14_TARGET := build/AntForestFarmOnly-$(VERSION)-iOS14.dylib
 SOURCES := PortEntry.m antforest/AntForestManager.m antforest/AFFloatLogView.m antforest/StepSimulator.m antforest/DebugTool/Tool.m antforest/DebugTool/UIView+Toast.m
+INCLUDES := -Iantforest -Iantforest/Headers/PSDJsBridge -Iantforest/Headers/PSDJsBridge/Protocol -Iantforest/DebugTool
+FRAMEWORKS := -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -framework WebKit
+COMMON := -fobjc-arc -dynamiclib $(SOURCES) $(INCLUDES) $(FRAMEWORKS)
+FARM_FLAG := -DAF_FARM_ONLY=1
 
-.PHONY: all clean test ios14
+.PHONY: all farm clean test
 
 all: $(TARGET) $(IOS14_TARGET)
+
+farm: $(FARM_TARGET) $(FARM_IOS14_TARGET)
 
 test:
 	sh tests/check_water_gift_recheck.sh
@@ -18,19 +26,37 @@ test:
 	sh tests/check_farm_task_paths.sh
 	sh tests/check_auto_revive_paths.sh
 
+# ---------- 全能版（iOS 15） ----------
 $(TARGET): $(SOURCES)
 	@mkdir -p build
-	$(CLANG) -target arm64-apple-ios15.0 -isysroot $(SDK) -fobjc-arc -dynamiclib $(SOURCES) -Iantforest -Iantforest/Headers/PSDJsBridge -Iantforest/Headers/PSDJsBridge/Protocol -Iantforest/DebugTool -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -framework WebKit -o build/AntForestPort-arm64-ios15.dylib
-	$(CLANG) -target arm64e-apple-ios15.0 -isysroot $(SDK) -fobjc-arc -dynamiclib $(SOURCES) -Iantforest -Iantforest/Headers/PSDJsBridge -Iantforest/Headers/PSDJsBridge/Protocol -Iantforest/DebugTool -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -framework WebKit -o build/AntForestPort-arm64e-ios15.dylib
+	$(CLANG) -target arm64-apple-ios15.0 -isysroot $(SDK) $(COMMON) -o build/AntForestPort-arm64-ios15.dylib
+	$(CLANG) -target arm64e-apple-ios15.0 -isysroot $(SDK) $(COMMON) -o build/AntForestPort-arm64e-ios15.dylib
 	$(LIPO) -create build/AntForestPort-arm64-ios15.dylib build/AntForestPort-arm64e-ios15.dylib -output $@
 	rm -f build/AntForestPort-arm64-ios15.dylib build/AntForestPort-arm64e-ios15.dylib
 
+# ---------- 全能版（iOS 14） ----------
 $(IOS14_TARGET): $(SOURCES)
 	@mkdir -p build
-	$(CLANG) -target arm64-apple-ios14.0 -isysroot $(SDK) -fobjc-arc -dynamiclib $(SOURCES) -Iantforest -Iantforest/Headers/PSDJsBridge -Iantforest/Headers/PSDJsBridge/Protocol -Iantforest/DebugTool -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -framework WebKit -o build/AntForestPort-arm64-ios14.dylib
-	$(CLANG) -target arm64e-apple-ios14.0 -isysroot $(SDK) -fobjc-arc -dynamiclib $(SOURCES) -Iantforest -Iantforest/Headers/PSDJsBridge -Iantforest/Headers/PSDJsBridge/Protocol -Iantforest/DebugTool -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -framework WebKit -o build/AntForestPort-arm64e-ios14.dylib
+	$(CLANG) -target arm64-apple-ios14.0 -isysroot $(SDK) $(COMMON) -o build/AntForestPort-arm64-ios14.dylib
+	$(CLANG) -target arm64e-apple-ios14.0 -isysroot $(SDK) $(COMMON) -o build/AntForestPort-arm64e-ios14.dylib
 	$(LIPO) -create build/AntForestPort-arm64-ios14.dylib build/AntForestPort-arm64e-ios14.dylib -output $@
 	rm -f build/AntForestPort-arm64-ios14.dylib build/AntForestPort-arm64e-ios14.dylib
+
+# ---------- 农场专版（iOS 15） ----------
+$(FARM_TARGET): $(SOURCES)
+	@mkdir -p build
+	$(CLANG) -target arm64-apple-ios15.0 -isysroot $(SDK) $(FARM_FLAG) $(COMMON) -o build/AntForestFarmOnly-arm64-ios15.dylib
+	$(CLANG) -target arm64e-apple-ios15.0 -isysroot $(SDK) $(FARM_FLAG) $(COMMON) -o build/AntForestFarmOnly-arm64e-ios15.dylib
+	$(LIPO) -create build/AntForestFarmOnly-arm64-ios15.dylib build/AntForestFarmOnly-arm64e-ios15.dylib -output $@
+	rm -f build/AntForestFarmOnly-arm64-ios15.dylib build/AntForestFarmOnly-arm64e-ios15.dylib
+
+# ---------- 农场专版（iOS 14） ----------
+$(FARM_IOS14_TARGET): $(SOURCES)
+	@mkdir -p build
+	$(CLANG) -target arm64-apple-ios14.0 -isysroot $(SDK) $(FARM_FLAG) $(COMMON) -o build/AntForestFarmOnly-arm64-ios14.dylib
+	$(CLANG) -target arm64e-apple-ios14.0 -isysroot $(SDK) $(FARM_FLAG) $(COMMON) -o build/AntForestFarmOnly-arm64e-ios14.dylib
+	$(LIPO) -create build/AntForestFarmOnly-arm64-ios14.dylib build/AntForestFarmOnly-arm64e-ios14.dylib -output $@
+	rm -f build/AntForestFarmOnly-arm64-ios14.dylib build/AntForestFarmOnly-arm64e-ios14.dylib
 
 clean:
 	rm -rf build
