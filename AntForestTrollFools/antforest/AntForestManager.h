@@ -34,6 +34,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property(atomic) NSInteger totalCollectedEnergy; //总收集能量
 @property(atomic) NSInteger todayCollectedEnergy;
 
+// ── 悬浮窗进度/统计（v3）────────────────────────────
+@property(atomic, copy) NSString *floatTaskProgress;   // 当前任务进度描述，如 "芭芭农场 3/12"
+@property(atomic) NSInteger floatQueueTotal;           // 本轮任务总数
+@property(atomic) NSInteger floatQueueDone;            // 本轮已完成数
+@property(atomic) BOOL floatTaskRunning;               // 任务队列是否运行中
+@property(atomic) NSInteger todayFertilizer;           // 今日累计肥料（农场任务奖励，单位"肥"）
+
 @property (nonatomic, strong) NSTimer *autoCollectTimer; //后台任务定时器
 @property(nonatomic, copy, nullable) NSString *lastCleanedOceanUserId;
 @property (nonatomic, strong) NSTimer *scheduledCollectTimer;

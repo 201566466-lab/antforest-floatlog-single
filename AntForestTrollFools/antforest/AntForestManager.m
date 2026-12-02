@@ -2050,6 +2050,9 @@ static NSMutableDictionary *friendOceanCleanCounts = nil;
 
 static NSMutableArray<NSDictionary *> *vitalityTaskQueue = nil;
 static BOOL vitalityTaskRunning = NO;
+static NSInteger sFloatQueueTotal = 0;
+static NSInteger sFloatQueueDone = 0;
+static NSString *sFertDate = nil;
 static NSMutableSet<NSString *> *gDailyCompletedTasks = nil;
 static NSMutableSet<NSString *> *gDailyFailedTasks = nil;
 static NSMutableSet<NSString *> *gDailyLoggedClaimKeys = nil;
@@ -2849,7 +2852,7 @@ static BOOL isSafeFarmTask(NSString *taskType, NSString *title) {
 -(void)queryMonopolyTaskListWithForce:(BOOL)force {
     if (!isWithinTaskActiveHours()) return;
     if (!self.enableAutoPatrolNew) return;
-    PSDJsBridge *bridge = self.monopolyBridge ?: self.rewardTaskBridge ?: self.jsBridge;
+    PSDJsBridge *bridge = self.monopolyBridge;
     if (!bridge) return;
     initDailyTaskCache();
     
@@ -2876,7 +2879,8 @@ static BOOL isSafeFarmTask(NSString *taskType, NSString *title) {
 -(void)queryOceanTaskListWithForce:(BOOL)force {
     if (!isWithinTaskActiveHours()) return;
     if (!self.enableAutoOceanTasks) return;
-    PSDJsBridge *bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : (self.rewardTaskBridge ?: self.jsBridge);
+    if (!self.oceanBridge || self.oceanBridge == self.jsBridge) return;
+    PSDJsBridge *bridge = self.oceanBridge;
     if (!bridge) return;
     initDailyTaskCache();
     
@@ -2953,7 +2957,7 @@ static NSString *sLastQueriedSceneCode = nil;
 -(void)queryFarmTaskListWithForce:(BOOL)force {
     if (!isWithinTaskActiveHours()) return;
     if (!self.enableAutoFarmTasks) return;
-    PSDJsBridge *bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
+    PSDJsBridge *bridge = self.farmBridge;
     if (!bridge) return;
     initDailyTaskCache();
     
@@ -3088,11 +3092,11 @@ static NSString *sLastQueriedSceneCode = nil;
     if (isAIFishScene) {
         bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isOceanScene) {
-        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : (self.rewardTaskBridge ?: self.jsBridge);
+        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : nil;
     } else if (isFarmScene) {
-        bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
+        bridge = self.farmBridge;
     } else if (isMonopolyScene) {
-        bridge = self.monopolyBridge ?: self.rewardTaskBridge ?: self.jsBridge;
+        bridge = self.monopolyBridge;
     } else if (isLotteryScene) {
         bridge = self.lotteryBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else {
@@ -3175,11 +3179,11 @@ static NSString *sLastQueriedSceneCode = nil;
     } else if (isAIFishScene) {
         bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isOceanScene) {
-        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : (self.rewardTaskBridge ?: self.jsBridge);
+        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : nil;
     } else if (isFarmScene) {
-        bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
+        bridge = self.farmBridge;
     } else if (isMonopolyScene) {
-        bridge = self.monopolyBridge ?: self.rewardTaskBridge ?: self.jsBridge;
+        bridge = self.monopolyBridge;
     } else if (isLotteryScene) {
         bridge = self.lotteryBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else {
@@ -3240,11 +3244,11 @@ static NSString *sLastQueriedSceneCode = nil;
     } else if (isAIFishScene) {
         bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isOceanScene) {
-        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : (self.rewardTaskBridge ?: self.jsBridge);
+        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : nil;
     } else if (isFarmScene) {
-        bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
+        bridge = self.farmBridge;
     } else if (isMonopolyScene) {
-        bridge = self.monopolyBridge ?: self.rewardTaskBridge ?: self.jsBridge;
+        bridge = self.monopolyBridge;
     } else if (isLotteryScene) {
         bridge = self.lotteryBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else {
@@ -3461,6 +3465,10 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
             @synchronized(self) {
                 if (!vitalityTaskQueue.count) {
                     vitalityTaskRunning = NO;
+                    self.floatTaskRunning = NO;
+                    self.floatQueueDone = sFloatQueueTotal;
+                    self.floatQueueTotal = sFloatQueueTotal;
+                    self.floatTaskProgress = @"本轮已完成";
                     gCurrentExecutingTaskKey = nil;
                     gCurrentExecutingTaskIsMultiStage = NO;
                     NSSet<NSString *> *executedScenes = [sExecutedScenesInCurrentRound copy];
@@ -3561,6 +3569,13 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                 if (item) {
                     [vitalityTaskQueue removeObjectAtIndex:0];
                 }
+                sFloatQueueDone = MAX(sFloatQueueDone, sFloatQueueTotal - (NSInteger)vitalityTaskQueue.count);
+                self.floatTaskRunning = YES;
+                self.floatQueueTotal = sFloatQueueTotal;
+                self.floatQueueDone = sFloatQueueDone;
+                NSString *actName = [item[@"title"] isKindOfClass:NSString.class] ? item[@"title"] : @"任务";
+                if (actName.length > 14) actName = [actName substringToIndex:14];
+                self.floatTaskProgress = [NSString stringWithFormat:@"%lu/%lu · %@", (unsigned long)sFloatQueueDone, (unsigned long)sFloatQueueTotal, actName];
             }
             
             if (![item isKindOfClass:NSDictionary.class]) {
@@ -3578,13 +3593,13 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
             BOOL isLotteryScene = [sceneCode containsString:@"NORMAL_DRAW"] || [sceneCode containsString:@"ACTIVITY_DRAW"] || [sceneCode containsString:@"DRAW"] || [sceneCode containsString:@"LOTTERY"];
             BOOL isOceanScene = [itemPrefix isEqualToString:@"神奇海洋"] || [sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"OCEAN"];
             if (isOceanScene) {
-                bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : (self.rewardTaskBridge ?: self.jsBridge);
+                bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : nil;
             } else if ([sceneCode containsString:@"AIFISH"]) {
                 bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
             } else if (isFarmScene) {
                 bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
             } else if (isMonopolyScene) {
-                bridge = self.monopolyBridge ?: self.rewardTaskBridge ?: self.jsBridge;
+                bridge = self.monopolyBridge;
             } else if (isLotteryScene) {
                 bridge = self.lotteryBridge ?: self.rewardTaskBridge ?: self.jsBridge;
             } else if (!bridge) {
@@ -4209,6 +4224,13 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                     }
                     if (shouldLogClaimSuccess) {
                         NSString *moduleTag = ([resolvedKey containsString:@"FARM"] || [resolvedKey containsString:@"ORCHARD"]) ? @"芭芭农场" : (([resolvedKey containsString:@"DRAW"] || [resolvedKey containsString:@"LOTTERY"]) ? @"森林寻宝" : (([resolvedKey containsString:@"MONOPOLY"] || [resolvedKey containsString:@"HSDWY"]) ? @"新版保护地" : (([resolvedKey containsString:@"RESCUE"] || [resolvedKey containsString:@"OCEAN"]) ? @"神奇海洋" : ([resolvedKey containsString:@"AIFISH"] ? @"AI摸鱼" : ([resolvedKey containsString:@"acc_task"] ? @"阶梯大奖" : @"领奖励")))));
+                        if ([moduleTag isEqualToString:@"芭芭农场"]) {
+                            NSString *td = getCurrentDateString();
+                            if (![sFertDate isEqualToString:td]) { sFertDate = td; self.todayFertilizer = 0; }
+                            NSDictionary *fertVO = [data[@"taskConfigResultVO"] isKindOfClass:NSDictionary.class] ? data[@"taskConfigResultVO"] : ([args[@"taskConfigResultVO"] isKindOfClass:NSDictionary.class] ? args[@"taskConfigResultVO"] : nil);
+                            NSInteger fert = [data[@"incAwardCount"] integerValue] ?: [args[@"incAwardCount"] integerValue] ?: [fertVO[@"awardCount"] integerValue];
+                            if (fert > 0) self.todayFertilizer += fert;
+                        }
                         if (isRightsSuccess) {
                             NSDictionary *tcVO = [data[@"taskConfigResultVO"] isKindOfClass:NSDictionary.class] ? data[@"taskConfigResultVO"] : ([args[@"taskConfigResultVO"] isKindOfClass:NSDictionary.class] ? args[@"taskConfigResultVO"] : nil);
                             NSString *awardType = tcVO[@"awardType"] ?: @"";
@@ -4750,7 +4772,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             
             // 仅拦截未完成的高风险任务与不可通过RPC自动完成的任务（已完成待领奖的任务绝不拦截，允许自动领奖）
             if ([sceneCode containsString:@"FARM"] || [sceneCode containsString:@"ORCHARD"] || [sceneCode isEqualToString:@"10021"] || [sceneCode isEqualToString:@"3646"] || [sceneCode hasPrefix:@"BABA_"]) {
-                if (!self.enableAutoFarmTasks || !(self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge)) continue;
+                if (!self.enableAutoFarmTasks || !self.farmBridge) continue;
                 if ([taskType containsString:@"ORCHARD_POP"] || [taskType containsString:@"MIGRATE"] || [taskType containsString:@"POP_MIGRATE"]) continue;
                 if (!hasPendingAward && ![taskStatus isEqualToString:@"FINISHED"] && ![taskStatus isEqualToString:@"CAN_RECEIVE"] && !isSafeFarmTask(taskType, taskTitle)) continue;
             } else if ([sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"OCEAN"]) {
@@ -4982,7 +5004,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                                   taskTitle, taskType, taskStatus, taskJumpBtn, awardDesc]];
             
             if (!self.enableAutoOceanTasks) continue;
-            if (!(self.oceanBridge && self.oceanBridge != self.jsBridge) && !self.rewardTaskBridge && !self.jsBridge) continue;
+            if (!self.oceanBridge || self.oceanBridge == self.jsBridge) continue;
             
             NSString *taskKey = [NSString stringWithFormat:@"%@:%@", sceneCode, taskType];
             BOOL isMultiIncomplete = isMultiStageIncompleteTask(taskTitle, 0, 0) || isMultiStageTaskFromDict(t, nil, bizInfo);
@@ -6844,6 +6866,22 @@ static void extractFarmTasksRecursive(id obj, int depth, NSMutableArray *outTask
                 }
             }
             
+            // 任务顺序优化：领奖(receive) > 签到(sign) > 兑换 > 完成 > 短浏览 > 长浏览
+            [tasksToQueue sortUsingComparator:^NSComparisonResult(NSDictionary *ta, NSDictionary *tb) {
+                NSInteger (^score)(NSDictionary *) = ^NSInteger(NSDictionary *t) {
+                    NSString *act = t[@"action"] ?: @"";
+                    if ([act isEqualToString:@"receive"]) return 0;
+                    if ([act isEqualToString:@"sign"]) return 1;
+                    if ([act isEqualToString:@"exchange"]) return 2;
+                    if ([act isEqualToString:@"finish"]) return 3;
+                    NSInteger sec = [t[@"browseSeconds"] respondsToSelector:@selector(integerValue)] ? [t[@"browseSeconds"] integerValue] : 15;
+                    return 10 + MIN(sec, 60);
+                };
+                NSInteger sa = score(ta), sb = score(tb);
+                if (sa < sb) return NSOrderedAscending;
+                if (sa > sb) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
             if (tasksToQueue.count > 0) {
                 BOOL shouldStart = NO;
                 @synchronized(self) {
@@ -6863,7 +6901,9 @@ static void extractFarmTasksRecursive(id obj, int depth, NSMutableArray *outTask
                     }
                 }
                 if (shouldStart) {
-                    [self recordStage:[NSString stringWithFormat:@"芭芭农场：规划 %lu 项待完成与领肥料操作", (unsigned long)tasksToQueue.count]];
+                    @synchronized(self) { sFloatQueueTotal = vitalityTaskQueue.count; sFloatQueueDone = 0; }
+                    self.floatQueueTotal = sFloatQueueTotal; self.floatQueueDone = 0; self.floatTaskRunning = YES;
+                    [self recordStage:[NSString stringWithFormat:@"芭芭农场：规划 %lu 项待完成与领肥料操作（进度见悬浮窗）", (unsigned long)tasksToQueue.count]];
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                         [self executeNextVitalityTask];
                     });

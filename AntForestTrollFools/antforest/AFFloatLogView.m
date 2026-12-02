@@ -6,7 +6,7 @@
 //  作为子 view 加到支付宝 keyWindow 上——只在自身 frame 内响应触摸，
 //  其余区域天然透传给支付宝，无需 hitTest 穿透（那是 SpringBoard 方案才需要的）。
 //
-//  v2：半透明卡片 + 右下角手柄可拖动调整宽高（尺寸持久化到 NSUserDefaults）。
+//  v3：半透明卡片 + 右下角手柄可拖动调整宽高 + 任务进度条 + 今日肥料统计。
 //
 
 #import "AFFloatLogView.h"
@@ -20,14 +20,17 @@ static NSString * const kAFFloatWKey     = @"AFFloatLogW";
 static NSString * const kAFFloatHKey     = @"AFFloatLogH";
 
 static CGFloat const kExpandedWDefault = 300.0;
-static CGFloat const kExpandedHDefault = 430.0;
+static CGFloat const kExpandedHDefault = 460.0;
 static CGFloat const kMinW = 210.0;                          // 最小宽
-static CGFloat const kMinH = 240.0;                          // 最小高
-static CGFloat const kChipW     = 132.0;
+static CGFloat const kMinH = 260.0;                          // 最小高
+static CGFloat const kChipW     = 150.0;
 static CGFloat const kChipH     = 40.0;
 static CGFloat const kEdge      = 10.0;
 static CGFloat const kHandleS   = 22.0;                      // 右下角调整手柄边长
-static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + 统计栏46
+static CGFloat const kTitleH    = 50.0;                      // 标题栏
+static CGFloat const kStatsH    = 42.0;                      // 统计栏（今日/累计）
+static CGFloat const kProgH     = 40.0;                      // 进度栏（v3 新增）
+static CGFloat const kHeaderH   = 132.0;                     // 50 + 42 + 40
 
 #pragma mark - 右下角调整手柄（画三条斜线做握柄纹理）
 
@@ -37,7 +40,7 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.68];
+        self.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.65];
         self.layer.cornerRadius = 5;
         self.userInteractionEnabled = YES;
     }
@@ -65,6 +68,10 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
 @property (nonatomic, strong) UIView *statsBar;
 @property (nonatomic, strong) UILabel *todayBadge;
 @property (nonatomic, strong) UILabel *totalBadge;
+@property (nonatomic, strong) UIView *progBar;               // v3 进度栏
+@property (nonatomic, strong) UILabel *progLabel;            // 进度文字
+@property (nonatomic, strong) UIView *progFill;              // 进度条填充
+@property (nonatomic, strong) UILabel *fertBadge;            // 今日肥料
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UIView *collapsedChip;
 @property (nonatomic, strong) UILabel *chipLabel;
@@ -95,7 +102,6 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
     self.backgroundColor = UIColor.clearColor;
     self.folded = [NSUserDefaults.standardUserDefaults boolForKey:kAFFloatFoldKey];
 
-    // 读回用户自定义宽高（无记录则用默认值）
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     CGFloat w = [ud floatForKey:kAFFloatWKey];
     CGFloat h = [ud floatForKey:kAFFloatHKey];
@@ -106,23 +112,20 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
     [self buildCollapsedChip];
     [self applyFoldStateAnimated:NO];
 
-    // 移动手势
     self.movePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
     self.movePan.delegate = self;
     [self addGestureRecognizer:self.movePan];
 
-    // 缩放手势（挂在手柄上）
     self.resizePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onResizePan:)];
     self.resizePan.delegate = self;
     [self.resizeHandle addGestureRecognizer:self.resizePan];
 
-    // 日志更新通知（复用原项目已有的 LogUpdated）
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(refresh)
                                                name:@"LogUpdated"
                                              object:nil];
-    // 定时兜底
-    [NSTimer scheduledTimerWithTimeInterval:3.0 target:self selector:@selector(refresh)
+    // 1.2 秒刷新：进度条更新更跟手
+    [NSTimer scheduledTimerWithTimeInterval:1.2 target:self selector:@selector(refresh)
                                    userInfo:nil repeats:YES];
     [self refresh];
     return self;
@@ -132,19 +135,19 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
 
 - (void)buildCard {
     UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.expandedW, self.expandedH)];
-    // 半透明卡片：alpha 0.80，能透出森林背景，文字仍清晰
-    card.backgroundColor = [UIColor colorWithRed:0.97 green:0.99 blue:0.97 alpha:0.80];
+    card.backgroundColor = [UIColor colorWithRed:0.97 green:0.99 blue:0.97 alpha:0.78];
     card.layer.cornerRadius = 16;
     card.layer.shadowColor = UIColor.blackColor.CGColor;
-    card.layer.shadowOpacity = 0.18;
+    card.layer.shadowOpacity = 0.16;
     card.layer.shadowRadius = 10;
     card.layer.shadowOffset = CGSizeMake(0, 3);
     card.clipsToBounds = NO;
     [self addSubview:card];
     self.card = card;
 
-    UIView *titleBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.expandedW, 52)];
-    titleBar.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.88];
+    // 标题栏
+    UIView *titleBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.expandedW, kTitleH)];
+    titleBar.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.86];
     titleBar.layer.cornerRadius = 16;
     titleBar.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
     [card addSubview:titleBar];
@@ -163,8 +166,9 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
     [fold addTarget:self action:@selector(toggleFold) forControlEvents:UIControlEventTouchUpInside];
     [titleBar addSubview:fold];
 
-    UIView *stats = [[UIView alloc] initWithFrame:CGRectMake(0, 52, self.expandedW, 46)];
-    stats.backgroundColor = [UIColor colorWithRed:0.91 green:0.96 blue:0.92 alpha:0.78];
+    // 统计栏（能量）
+    UIView *stats = [[UIView alloc] initWithFrame:CGRectMake(0, kTitleH, self.expandedW, kStatsH)];
+    stats.backgroundColor = [UIColor colorWithRed:0.91 green:0.96 blue:0.92 alpha:0.72];
     [card addSubview:stats];
     self.statsBar = stats;
 
@@ -180,13 +184,38 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
     [stats addSubview:total];
     self.totalBadge = total;
 
+    // 进度栏（v3）
+    UIView *prog = [[UIView alloc] initWithFrame:CGRectMake(0, kTitleH + kStatsH, self.expandedW, kProgH)];
+    prog.backgroundColor = [UIColor colorWithRed:0.86 green:0.93 blue:0.87 alpha:0.70];
+    [card addSubview:prog];
+    self.progBar = prog;
+
+    UILabel *progLabel = [[UILabel alloc] init];
+    progLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    progLabel.textColor = [UIColor colorWithRed:0.05 green:0.30 blue:0.17 alpha:1.0];
+    progLabel.text = @"任务空闲";
+    [prog addSubview:progLabel];
+    self.progLabel = progLabel;
+
+    UIView *progFill = [[UIView alloc] initWithFrame:CGRectMake(0, kProgH - 3, 0, 3)];
+    progFill.backgroundColor = [UIColor colorWithRed:0.10 green:0.55 blue:0.28 alpha:0.95];
+    [prog addSubview:progFill];
+    self.progFill = progFill;
+
+    UILabel *fert = [[UILabel alloc] init];
+    fert.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    fert.textColor = [UIColor colorWithRed:0.55 green:0.30 blue:0.05 alpha:1.0];
+    [prog addSubview:fert];
+    self.fertBadge = fert;
+
+    // 日志表
     UITableView *tv = [[UITableView alloc] initWithFrame:CGRectMake(0, kHeaderH, self.expandedW, self.expandedH - kHeaderH)
                                                    style:UITableViewStylePlain];
     tv.dataSource = self;
     tv.delegate = self;
     tv.backgroundColor = UIColor.clearColor;
     tv.separatorStyle = UITableViewCellSeparatorStyleSingleLine;
-    tv.rowHeight = 52;
+    tv.rowHeight = 50;
     tv.showsVerticalScrollIndicator = YES;
     tv.bounces = NO;
     tv.userInteractionEnabled = YES;
@@ -194,7 +223,6 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
     [card addSubview:tv];
     self.tableView = tv;
 
-    // 右下角缩放手柄
     AFResizeHandle *handle = [[AFResizeHandle alloc] initWithFrame:CGRectMake(self.expandedW - kHandleS - 4, self.expandedH - kHandleS - 4, kHandleS, kHandleS)];
     [card addSubview:handle];
     self.resizeHandle = handle;
@@ -203,6 +231,8 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
     fold.translatesAutoresizingMaskIntoConstraints = NO;
     today.translatesAutoresizingMaskIntoConstraints = NO;
     total.translatesAutoresizingMaskIntoConstraints = NO;
+    progLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    fert.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
         [title.leadingAnchor constraintEqualToAnchor:titleBar.leadingAnchor constant:14],
         [title.centerYAnchor constraintEqualToAnchor:titleBar.centerYAnchor],
@@ -213,16 +243,19 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
         [today.centerYAnchor constraintEqualToAnchor:stats.centerYAnchor],
         [total.trailingAnchor constraintEqualToAnchor:stats.trailingAnchor constant:-14],
         [total.centerYAnchor constraintEqualToAnchor:stats.centerYAnchor],
+        [progLabel.leadingAnchor constraintEqualToAnchor:prog.leadingAnchor constant:14],
+        [progLabel.centerYAnchor constraintEqualToAnchor:prog.centerYAnchor constant:-5],
+        [fert.trailingAnchor constraintEqualToAnchor:prog.trailingAnchor constant:-14],
+        [fert.centerYAnchor constraintEqualToAnchor:prog.centerYAnchor constant:-5],
     ]];
 }
 
 - (void)buildCollapsedChip {
     UIView *chip = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kChipW, kChipH)];
-    // 折叠胶囊也调低不透明度
-    chip.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.82];
+    chip.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.80];
     chip.layer.cornerRadius = kChipH / 2;
     chip.layer.shadowColor = UIColor.blackColor.CGColor;
-    chip.layer.shadowOpacity = 0.20;
+    chip.layer.shadowOpacity = 0.18;
     chip.layer.shadowRadius = 6;
     chip.layer.shadowOffset = CGSizeMake(0, 2);
 
@@ -255,7 +288,7 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
     void (^block)(void) = ^{
         self.card.hidden = self.folded;
         self.collapsedChip.hidden = !self.folded;
-        self.resizeHandle.hidden = self.folded;             // 折叠时隐藏手柄
+        self.resizeHandle.hidden = self.folded;
         CGSize target = self.folded ? CGSizeMake(kChipW, kChipH) : CGSizeMake(self.expandedW, self.expandedH);
         CGRect f = self.frame;
         f.size = target;
@@ -279,6 +312,7 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
     self.card.frame = CGRectMake(0, 0, self.expandedW, self.expandedH);
     CGRect tb = self.titleBar.frame; tb.size.width = self.expandedW; self.titleBar.frame = tb;
     CGRect sb = self.statsBar.frame; sb.size.width = self.expandedW; self.statsBar.frame = sb;
+    CGRect pb = self.progBar.frame; pb.size.width = self.expandedW; self.progBar.frame = pb;
     self.tableView.frame = CGRectMake(0, kHeaderH, self.expandedW, self.expandedH - kHeaderH);
     self.resizeHandle.frame = CGRectMake(self.expandedW - kHandleS - 4, self.expandedH - kHandleS - 4, kHandleS, kHandleS);
 }
@@ -298,10 +332,34 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
         } else {
             self.totalBadge.text = [NSString stringWithFormat:@"累计 %lld g", total];
         }
+
+        // 进度（v3）：优先显示 manager 暴露的实时进度，否则回退到"空闲/运行中"
+        NSString *prog = manager.floatTaskProgress;
+        BOOL running = manager.floatTaskRunning;
+        NSInteger qt = manager.floatQueueTotal;
+        NSInteger qd = manager.floatQueueDone;
+        if (prog.length) {
+            self.progLabel.text = (running && qt > 0)
+                ? [NSString stringWithFormat:@"任务 %@ · %@", prog, @"进行中"]
+                : prog;
+        } else if (running) {
+            self.progLabel.text = @"任务进行中…";
+        } else {
+            self.progLabel.text = @"任务空闲（进对应页面自动做）";
+        }
+        CGFloat ratio = (qt > 0) ? (CGFloat)qd / (CGFloat)qt : 0.0;
+        if (!running && qt > 0 && qd >= qt) ratio = 1.0;
+        CGRect pf = self.progFill.frame;
+        pf.size.width = (self.progBar.bounds.size.width - 0) * MIN(MAX(ratio, 0), 1);
+        self.progFill.frame = pf;
+
+        // 今日肥料（v3）
+        NSInteger fert = manager.todayFertilizer;
+        self.fertBadge.text = fert > 0 ? [NSString stringWithFormat:@"今日肥料 %ld", (long)fert] : @"肥料 0";
+
         self.chipLabel.text = [NSString stringWithFormat:@"收取 %lld g", today];
         [self.tableView reloadData];
     } @catch (__unused NSException *e) {
-        // 读取失败保持旧数据
     }
 }
 
@@ -309,14 +367,14 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     NSArray *logs = [AntForestManager sharedInstance].logRecord;
-    return MIN(logs.count, 40); // 最多显示最近 40 条
+    return MIN(logs.count, 40);
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AFFloatLogCell" forIndexPath:indexPath];
     NSArray *logs = [AntForestManager sharedInstance].logRecord;
     if (indexPath.row < logs.count) {
-        cell.textLabel.text = logs[logs.count - indexPath.row - 1]; // 最新在最上
+        cell.textLabel.text = logs[logs.count - indexPath.row - 1];
     } else {
         cell.textLabel.text = @"";
     }
@@ -324,7 +382,6 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
     cell.textLabel.numberOfLines = 2;
     cell.textLabel.textColor = [UIColor colorWithRed:0.08 green:0.20 blue:0.14 alpha:1.0];
     cell.backgroundColor = UIColor.clearColor;
-    // 单元格背景也跟随透明，避免挡住卡片半透明效果
     cell.contentView.backgroundColor = UIColor.clearColor;
     return cell;
 }
@@ -395,11 +452,9 @@ static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + �
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
-    // 缩放手势只接收手柄上的触摸
     if (gestureRecognizer == self.resizePan) {
         return [touch.view isDescendantOfView:self.resizeHandle];
     }
-    // 移动手势：表格滚动、折叠按钮、手柄区域都让出去
     if (gestureRecognizer == self.movePan) {
         if ([touch.view isDescendantOfView:self.tableView]) return NO;
         if ([touch.view isDescendantOfView:self.resizeHandle]) return NO;
