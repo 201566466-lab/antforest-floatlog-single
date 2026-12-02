@@ -6,6 +6,8 @@
 //  作为子 view 加到支付宝 keyWindow 上——只在自身 frame 内响应触摸，
 //  其余区域天然透传给支付宝，无需 hitTest 穿透（那是 SpringBoard 方案才需要的）。
 //
+//  v2：半透明卡片 + 右下角手柄可拖动调整宽高（尺寸持久化到 NSUserDefaults）。
+//
 
 #import "AFFloatLogView.h"
 #import "AntForestManager.h"
@@ -14,21 +16,64 @@ static NSInteger const AFFloatLogViewTag = 941205;           // 与叶子按钮 
 static NSString * const kAFFloatFoldKey  = @"AFFloatLogFolded";
 static NSString * const kAFFloatPosXKey  = @"AFFloatLogPosX";
 static NSString * const kAFFloatPosYKey  = @"AFFloatLogPosY";
+static NSString * const kAFFloatWKey     = @"AFFloatLogW";
+static NSString * const kAFFloatHKey     = @"AFFloatLogH";
 
-static CGFloat const kExpandedW = 300.0;
-static CGFloat const kExpandedH = 430.0;
+static CGFloat const kExpandedWDefault = 300.0;
+static CGFloat const kExpandedHDefault = 430.0;
+static CGFloat const kMinW = 210.0;                          // 最小宽
+static CGFloat const kMinH = 240.0;                          // 最小高
 static CGFloat const kChipW     = 132.0;
 static CGFloat const kChipH     = 40.0;
 static CGFloat const kEdge      = 10.0;
+static CGFloat const kHandleS   = 22.0;                      // 右下角调整手柄边长
+static CGFloat const kHeaderH   = 98.0;                      // 标题栏52 + 统计栏46
+
+#pragma mark - 右下角调整手柄（画三条斜线做握柄纹理）
+
+@interface AFResizeHandle : UIView
+@end
+@implementation AFResizeHandle
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.68];
+        self.layer.cornerRadius = 5;
+        self.userInteractionEnabled = YES;
+    }
+    return self;
+}
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGContextSetStrokeColorWithColor(ctx, UIColor.whiteColor.CGColor);
+    CGContextSetLineWidth(ctx, 1.4);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGFloat s = self.bounds.size.width;
+    for (int i = 0; i < 3; i++) {
+        CGFloat o = 5 + i * 5;
+        CGContextMoveToPoint(ctx, o, s - 3);
+        CGContextAddLineToPoint(ctx, s - 3, o);
+    }
+    CGContextStrokePath(ctx);
+}
+@end
 
 @interface AFFloatLogView () <UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIView *card;
+@property (nonatomic, strong) UIView *titleBar;
+@property (nonatomic, strong) UIView *statsBar;
 @property (nonatomic, strong) UILabel *todayBadge;
 @property (nonatomic, strong) UILabel *totalBadge;
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UIView *collapsedChip;
 @property (nonatomic, strong) UILabel *chipLabel;
+@property (nonatomic, strong) AFResizeHandle *resizeHandle;
+@property (nonatomic, strong) UIPanGestureRecognizer *movePan;
+@property (nonatomic, strong) UIPanGestureRecognizer *resizePan;
 @property (nonatomic, assign) BOOL folded;
+@property (nonatomic, assign) CGFloat expandedW;
+@property (nonatomic, assign) CGFloat expandedH;
 @end
 
 @implementation AFFloatLogView
@@ -50,13 +95,26 @@ static CGFloat const kEdge      = 10.0;
     self.backgroundColor = UIColor.clearColor;
     self.folded = [NSUserDefaults.standardUserDefaults boolForKey:kAFFloatFoldKey];
 
+    // 读回用户自定义宽高（无记录则用默认值）
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    CGFloat w = [ud floatForKey:kAFFloatWKey];
+    CGFloat h = [ud floatForKey:kAFFloatHKey];
+    self.expandedW = w > 0 ? w : kExpandedWDefault;
+    self.expandedH = h > 0 ? h : kExpandedHDefault;
+
     [self buildCard];
     [self buildCollapsedChip];
     [self applyFoldStateAnimated:NO];
 
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
-    pan.delegate = self;
-    [self addGestureRecognizer:pan];
+    // 移动手势
+    self.movePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+    self.movePan.delegate = self;
+    [self addGestureRecognizer:self.movePan];
+
+    // 缩放手势（挂在手柄上）
+    self.resizePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onResizePan:)];
+    self.resizePan.delegate = self;
+    [self.resizeHandle addGestureRecognizer:self.resizePan];
 
     // 日志更新通知（复用原项目已有的 LogUpdated）
     [NSNotificationCenter.defaultCenter addObserver:self
@@ -73,22 +131,24 @@ static CGFloat const kEdge      = 10.0;
 #pragma mark - UI 构建
 
 - (void)buildCard {
-    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kExpandedW, kExpandedH)];
-    card.backgroundColor = [UIColor colorWithRed:0.97 green:0.99 blue:0.97 alpha:0.97];
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.expandedW, self.expandedH)];
+    // 半透明卡片：alpha 0.80，能透出森林背景，文字仍清晰
+    card.backgroundColor = [UIColor colorWithRed:0.97 green:0.99 blue:0.97 alpha:0.80];
     card.layer.cornerRadius = 16;
     card.layer.shadowColor = UIColor.blackColor.CGColor;
-    card.layer.shadowOpacity = 0.22;
+    card.layer.shadowOpacity = 0.18;
     card.layer.shadowRadius = 10;
     card.layer.shadowOffset = CGSizeMake(0, 3);
     card.clipsToBounds = NO;
     [self addSubview:card];
     self.card = card;
 
-    UIView *titleBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kExpandedW, 52)];
-    titleBar.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:1.0];
+    UIView *titleBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.expandedW, 52)];
+    titleBar.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.88];
     titleBar.layer.cornerRadius = 16;
     titleBar.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
     [card addSubview:titleBar];
+    self.titleBar = titleBar;
 
     UILabel *title = [[UILabel alloc] init];
     title.text = @"收取记录";
@@ -103,9 +163,10 @@ static CGFloat const kEdge      = 10.0;
     [fold addTarget:self action:@selector(toggleFold) forControlEvents:UIControlEventTouchUpInside];
     [titleBar addSubview:fold];
 
-    UIView *stats = [[UIView alloc] initWithFrame:CGRectMake(0, 52, kExpandedW, 46)];
-    stats.backgroundColor = [UIColor colorWithRed:0.91 green:0.96 blue:0.92 alpha:1.0];
+    UIView *stats = [[UIView alloc] initWithFrame:CGRectMake(0, 52, self.expandedW, 46)];
+    stats.backgroundColor = [UIColor colorWithRed:0.91 green:0.96 blue:0.92 alpha:0.78];
     [card addSubview:stats];
+    self.statsBar = stats;
 
     UILabel *today = [[UILabel alloc] init];
     today.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
@@ -119,7 +180,7 @@ static CGFloat const kEdge      = 10.0;
     [stats addSubview:total];
     self.totalBadge = total;
 
-    UITableView *tv = [[UITableView alloc] initWithFrame:CGRectMake(0, 98, kExpandedW, kExpandedH - 98)
+    UITableView *tv = [[UITableView alloc] initWithFrame:CGRectMake(0, kHeaderH, self.expandedW, self.expandedH - kHeaderH)
                                                    style:UITableViewStylePlain];
     tv.dataSource = self;
     tv.delegate = self;
@@ -132,6 +193,11 @@ static CGFloat const kEdge      = 10.0;
     [tv registerClass:UITableViewCell.class forCellReuseIdentifier:@"AFFloatLogCell"];
     [card addSubview:tv];
     self.tableView = tv;
+
+    // 右下角缩放手柄
+    AFResizeHandle *handle = [[AFResizeHandle alloc] initWithFrame:CGRectMake(self.expandedW - kHandleS - 4, self.expandedH - kHandleS - 4, kHandleS, kHandleS)];
+    [card addSubview:handle];
+    self.resizeHandle = handle;
 
     title.translatesAutoresizingMaskIntoConstraints = NO;
     fold.translatesAutoresizingMaskIntoConstraints = NO;
@@ -152,10 +218,11 @@ static CGFloat const kEdge      = 10.0;
 
 - (void)buildCollapsedChip {
     UIView *chip = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kChipW, kChipH)];
-    chip.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.94];
+    // 折叠胶囊也调低不透明度
+    chip.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:0.82];
     chip.layer.cornerRadius = kChipH / 2;
     chip.layer.shadowColor = UIColor.blackColor.CGColor;
-    chip.layer.shadowOpacity = 0.25;
+    chip.layer.shadowOpacity = 0.20;
     chip.layer.shadowRadius = 6;
     chip.layer.shadowOffset = CGSizeMake(0, 2);
 
@@ -188,7 +255,8 @@ static CGFloat const kEdge      = 10.0;
     void (^block)(void) = ^{
         self.card.hidden = self.folded;
         self.collapsedChip.hidden = !self.folded;
-        CGSize target = self.folded ? CGSizeMake(kChipW, kChipH) : CGSizeMake(kExpandedW, kExpandedH);
+        self.resizeHandle.hidden = self.folded;             // 折叠时隐藏手柄
+        CGSize target = self.folded ? CGSizeMake(kChipW, kChipH) : CGSizeMake(self.expandedW, self.expandedH);
         CGRect f = self.frame;
         f.size = target;
         self.frame = f;
@@ -199,6 +267,20 @@ static CGFloat const kEdge      = 10.0;
     } else {
         block();
     }
+}
+
+#pragma mark - 子视图随尺寸重排
+
+- (void)layoutForCurrentSize {
+    CGRect f = self.frame;
+    f.size = CGSizeMake(self.expandedW, self.expandedH);
+    self.frame = f;
+
+    self.card.frame = CGRectMake(0, 0, self.expandedW, self.expandedH);
+    CGRect tb = self.titleBar.frame; tb.size.width = self.expandedW; self.titleBar.frame = tb;
+    CGRect sb = self.statsBar.frame; sb.size.width = self.expandedW; self.statsBar.frame = sb;
+    self.tableView.frame = CGRectMake(0, kHeaderH, self.expandedW, self.expandedH - kHeaderH);
+    self.resizeHandle.frame = CGRectMake(self.expandedW - kHandleS - 4, self.expandedH - kHandleS - 4, kHandleS, kHandleS);
 }
 
 #pragma mark - 数据（直读 manager 内存）
@@ -242,10 +324,12 @@ static CGFloat const kEdge      = 10.0;
     cell.textLabel.numberOfLines = 2;
     cell.textLabel.textColor = [UIColor colorWithRed:0.08 green:0.20 blue:0.14 alpha:1.0];
     cell.backgroundColor = UIColor.clearColor;
+    // 单元格背景也跟随透明，避免挡住卡片半透明效果
+    cell.contentView.backgroundColor = UIColor.clearColor;
     return cell;
 }
 
-#pragma mark - 拖动
+#pragma mark - 拖动 / 缩放
 
 - (void)onPan:(UIPanGestureRecognizer *)gesture {
     CGPoint delta = [gesture translationInView:self.superview];
@@ -260,6 +344,29 @@ static CGFloat const kEdge      = 10.0;
         NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
         [ud setFloat:self.center.x forKey:kAFFloatPosXKey];
         [ud setFloat:self.center.y forKey:kAFFloatPosYKey];
+    }
+}
+
+- (void)onResizePan:(UIPanGestureRecognizer *)gesture {
+    if (self.folded) return;
+    CGPoint delta = [gesture translationInView:self];
+    [gesture setTranslation:CGPointZero inView:self];
+
+    CGFloat newW = self.expandedW + delta.x;
+    CGFloat newH = self.expandedH + delta.y;
+    UIView *sv = self.superview;
+    CGFloat maxW = sv ? sv.bounds.size.width  - 2 * kEdge : 480;
+    CGFloat maxH = sv ? sv.bounds.size.height - 80 : 720;
+    self.expandedW = MIN(MAX(newW, kMinW), maxW);
+    self.expandedH = MIN(MAX(newH, kMinH), maxH);
+
+    [self layoutForCurrentSize];
+    [self clampToScreen];
+
+    if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled) {
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        [ud setFloat:self.expandedW forKey:kAFFloatWKey];
+        [ud setFloat:self.expandedH forKey:kAFFloatHKey];
     }
 }
 
@@ -288,7 +395,16 @@ static CGFloat const kEdge      = 10.0;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
-    if ([touch.view isDescendantOfView:self.tableView]) return NO; // 表格滚动优先
+    // 缩放手势只接收手柄上的触摸
+    if (gestureRecognizer == self.resizePan) {
+        return [touch.view isDescendantOfView:self.resizeHandle];
+    }
+    // 移动手势：表格滚动、折叠按钮、手柄区域都让出去
+    if (gestureRecognizer == self.movePan) {
+        if ([touch.view isDescendantOfView:self.tableView]) return NO;
+        if ([touch.view isDescendantOfView:self.resizeHandle]) return NO;
+        if ([touch.view isKindOfClass:UIButton.class]) return NO;
+    }
     return YES;
 }
 

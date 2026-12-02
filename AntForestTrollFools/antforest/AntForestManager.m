@@ -2849,7 +2849,7 @@ static BOOL isSafeFarmTask(NSString *taskType, NSString *title) {
 -(void)queryMonopolyTaskListWithForce:(BOOL)force {
     if (!isWithinTaskActiveHours()) return;
     if (!self.enableAutoPatrolNew) return;
-    PSDJsBridge *bridge = self.monopolyBridge;
+    PSDJsBridge *bridge = self.monopolyBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     if (!bridge) return;
     initDailyTaskCache();
     
@@ -2876,8 +2876,7 @@ static BOOL isSafeFarmTask(NSString *taskType, NSString *title) {
 -(void)queryOceanTaskListWithForce:(BOOL)force {
     if (!isWithinTaskActiveHours()) return;
     if (!self.enableAutoOceanTasks) return;
-    if (!self.oceanBridge || self.oceanBridge == self.jsBridge) return;
-    PSDJsBridge *bridge = self.oceanBridge;
+    PSDJsBridge *bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : (self.rewardTaskBridge ?: self.jsBridge);
     if (!bridge) return;
     initDailyTaskCache();
     
@@ -2954,7 +2953,7 @@ static NSString *sLastQueriedSceneCode = nil;
 -(void)queryFarmTaskListWithForce:(BOOL)force {
     if (!isWithinTaskActiveHours()) return;
     if (!self.enableAutoFarmTasks) return;
-    PSDJsBridge *bridge = self.farmBridge;
+    PSDJsBridge *bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     if (!bridge) return;
     initDailyTaskCache();
     
@@ -3089,11 +3088,11 @@ static NSString *sLastQueriedSceneCode = nil;
     if (isAIFishScene) {
         bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isOceanScene) {
-        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : nil;
+        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : (self.rewardTaskBridge ?: self.jsBridge);
     } else if (isFarmScene) {
-        bridge = self.farmBridge;
+        bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isMonopolyScene) {
-        bridge = self.monopolyBridge;
+        bridge = self.monopolyBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isLotteryScene) {
         bridge = self.lotteryBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else {
@@ -3176,11 +3175,11 @@ static NSString *sLastQueriedSceneCode = nil;
     } else if (isAIFishScene) {
         bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isOceanScene) {
-        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : nil;
+        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : (self.rewardTaskBridge ?: self.jsBridge);
     } else if (isFarmScene) {
-        bridge = self.farmBridge;
+        bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isMonopolyScene) {
-        bridge = self.monopolyBridge;
+        bridge = self.monopolyBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isLotteryScene) {
         bridge = self.lotteryBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else {
@@ -3241,11 +3240,11 @@ static NSString *sLastQueriedSceneCode = nil;
     } else if (isAIFishScene) {
         bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isOceanScene) {
-        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : nil;
+        bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : (self.rewardTaskBridge ?: self.jsBridge);
     } else if (isFarmScene) {
-        bridge = self.farmBridge;
+        bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isMonopolyScene) {
-        bridge = self.monopolyBridge;
+        bridge = self.monopolyBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isLotteryScene) {
         bridge = self.lotteryBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else {
@@ -3579,13 +3578,13 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
             BOOL isLotteryScene = [sceneCode containsString:@"NORMAL_DRAW"] || [sceneCode containsString:@"ACTIVITY_DRAW"] || [sceneCode containsString:@"DRAW"] || [sceneCode containsString:@"LOTTERY"];
             BOOL isOceanScene = [itemPrefix isEqualToString:@"神奇海洋"] || [sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"OCEAN"];
             if (isOceanScene) {
-                bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : nil;
+                bridge = (self.oceanBridge && self.oceanBridge != self.jsBridge) ? self.oceanBridge : (self.rewardTaskBridge ?: self.jsBridge);
             } else if ([sceneCode containsString:@"AIFISH"]) {
                 bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
             } else if (isFarmScene) {
                 bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
             } else if (isMonopolyScene) {
-                bridge = self.monopolyBridge;
+                bridge = self.monopolyBridge ?: self.rewardTaskBridge ?: self.jsBridge;
             } else if (isLotteryScene) {
                 bridge = self.lotteryBridge ?: self.rewardTaskBridge ?: self.jsBridge;
             } else if (!bridge) {
@@ -4751,7 +4750,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             
             // 仅拦截未完成的高风险任务与不可通过RPC自动完成的任务（已完成待领奖的任务绝不拦截，允许自动领奖）
             if ([sceneCode containsString:@"FARM"] || [sceneCode containsString:@"ORCHARD"] || [sceneCode isEqualToString:@"10021"] || [sceneCode isEqualToString:@"3646"] || [sceneCode hasPrefix:@"BABA_"]) {
-                if (!self.enableAutoFarmTasks || !self.farmBridge) continue;
+                if (!self.enableAutoFarmTasks || !(self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge)) continue;
                 if ([taskType containsString:@"ORCHARD_POP"] || [taskType containsString:@"MIGRATE"] || [taskType containsString:@"POP_MIGRATE"]) continue;
                 if (!hasPendingAward && ![taskStatus isEqualToString:@"FINISHED"] && ![taskStatus isEqualToString:@"CAN_RECEIVE"] && !isSafeFarmTask(taskType, taskTitle)) continue;
             } else if ([sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"OCEAN"]) {
@@ -4983,7 +4982,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                                   taskTitle, taskType, taskStatus, taskJumpBtn, awardDesc]];
             
             if (!self.enableAutoOceanTasks) continue;
-            if (!self.oceanBridge || self.oceanBridge == self.jsBridge) continue;
+            if (!(self.oceanBridge && self.oceanBridge != self.jsBridge) && !self.rewardTaskBridge && !self.jsBridge) continue;
             
             NSString *taskKey = [NSString stringWithFormat:@"%@:%@", sceneCode, taskType];
             BOOL isMultiIncomplete = isMultiStageIncompleteTask(taskTitle, 0, 0) || isMultiStageTaskFromDict(t, nil, bizInfo);
