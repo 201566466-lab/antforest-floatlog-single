@@ -26,8 +26,8 @@ static CGFloat const kExpandedWDefault = 320.0;
 static CGFloat const kExpandedHDefault = 540.0;
 static CGFloat const kMinW = 240.0;                          // 最小宽
 static CGFloat const kMinH = 340.0;                          // 最小高
-static CGFloat const kChipW     = 150.0;
-static CGFloat const kChipH     = 40.0;
+static CGFloat const kChipW     = 250.0;                      // v3.5：加宽以容纳实时日志正文
+static CGFloat const kChipH     = 44.0;
 static CGFloat const kEdge      = 10.0;
 static CGFloat const kHandleS   = 22.0;                      // 右下角调整手柄边长
 static CGFloat const kTitleH    = 50.0;                      // 标题栏
@@ -85,7 +85,9 @@ static CGFloat const kHeaderH   = 194.0;                     // 50 + 42 + 62 + 4
 @property (nonatomic, strong) UILabel *fertBadge;            // 今日肥料（进度栏内）
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UIView *collapsedChip;
-@property (nonatomic, strong) UILabel *chipLabel;
+@property (nonatomic, strong) UILabel *chipLabel;              // v3.5：折叠小窗显示最新一条任务日志
+@property (nonatomic, strong) UIView *chipDot;                 // v3.5：运行呼吸灯
+@property (nonatomic, assign) NSInteger blinkTick;             // v3.5：呼吸动画节拍
 @property (nonatomic, strong) AFResizeHandle *resizeHandle;
 @property (nonatomic, strong) UIPanGestureRecognizer *movePan;
 @property (nonatomic, strong) UIPanGestureRecognizer *resizePan;
@@ -319,7 +321,7 @@ static CGFloat const kHeaderH   = 194.0;                     // 50 + 42 + 62 + 4
 - (void)buildCollapsedChip {
     UIView *chip = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kChipW, kChipH)];
     chip.backgroundColor = [UIColor colorWithRed:0.06 green:0.35 blue:0.20 alpha:1.0];
-    chip.layer.cornerRadius = kChipH / 2;
+    chip.layer.cornerRadius = 12;
     chip.layer.shadowColor = UIColor.blackColor.CGColor;
     chip.layer.shadowOpacity = 0.18;
     chip.layer.shadowRadius = 6;
@@ -329,12 +331,23 @@ static CGFloat const kHeaderH   = 194.0;                     // 50 + 42 + 62 + 4
     [chip addGestureRecognizer:tap];
     chip.userInteractionEnabled = YES;
 
-    UILabel *label = [[UILabel alloc] init];
-    label.text = @"收取记录";
+    // 左侧运行呼吸灯：任务进行中时绿灯闪烁，空闲时灰灯常亮
+    UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(11, (kChipH - 9) / 2, 9, 9)];
+    dot.backgroundColor = [UIColor colorWithRed:0.55 green:0.60 blue:0.56 alpha:1.0];
+    dot.layer.cornerRadius = 4.5;
+    [chip addSubview:dot];
+    self.chipDot = dot;
+
+    // 右侧两行：上行最新任务日志正文，下行时间戳
+    CGFloat tx = 27;
+    CGFloat tw = kChipW - tx - 10;
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(tx, 3, tw, kChipH - 6)];
+    label.text = @"任务准备中…";
     label.textColor = UIColor.whiteColor;
-    label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    label.textAlignment = NSTextAlignmentCenter;
-    label.frame = chip.bounds;
+    label.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    label.textAlignment = NSTextAlignmentLeft;
+    label.numberOfLines = 2;
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
     [chip addSubview:label];
     self.chipLabel = label;
 
@@ -466,7 +479,59 @@ static CGFloat const kHeaderH   = 194.0;                     // 50 + 42 + 62 + 4
         setCell(self.ovStep,     @"步数", stepValue);
         setCell(self.ovTotal,    @"合计", [NSString stringWithFormat:@"%ld 次", (long)manager.todayTaskDone]);
 
-        self.chipLabel.text = [NSString stringWithFormat:@"收取 %lld g", today];
+        // ── v3.5 折叠小窗：实时任务日志 + 运行呼吸灯 ──
+        // 从日志数组倒序取最新一条非诊断记录，格式 "时间\n正文"
+        NSArray *logs = manager.logRecord;
+        NSString *latest = nil;
+        for (NSInteger i = (NSInteger)logs.count - 1; i >= 0; i--) {
+            NSString *cand = logs[i];
+            if ([cand isKindOfClass:NSString.class] && cand.length &&
+                ![cand containsString:@"诊断 ·"] && ![cand hasPrefix:@"诊断 ·"]) {
+                latest = cand;
+                break;
+            }
+        }
+        NSString *logBody = @"";
+        NSString *logTime = @"";
+        if (latest.length) {
+            NSArray *parts = [latest componentsSeparatedByString:@"\n"];
+            if (parts.count >= 2) {
+                logTime = parts.firstObject;
+                logBody = [[parts subarrayWithRange:NSMakeRange(1, parts.count - 1)] componentsJoinedByString:@" "];
+            } else {
+                logBody = latest;
+            }
+        }
+        if (!logBody.length) {
+            logBody = manager.floatTaskRunning ? @"任务执行中…" : @"等待任务（进对应页面自动做）";
+        }
+        NSString *chipText = logTime.length ? [NSString stringWithFormat:@"%@\n%@", logBody, logTime] : logBody;
+        NSMutableAttributedString *chipAS = [[NSMutableAttributedString alloc] initWithString:chipText];
+        NSUInteger bodyLen = MIN(logBody.length, chipAS.length);
+        [chipAS addAttribute:NSFontAttributeName value:[UIFont systemFontOfSize:11 weight:UIFontWeightSemibold] range:NSMakeRange(0, bodyLen)];
+        [chipAS addAttribute:NSForegroundColorAttributeName value:UIColor.whiteColor range:NSMakeRange(0, bodyLen)];
+        if (logTime.length && bodyLen + 1 + logTime.length <= chipAS.length) {
+            NSRange tr = NSMakeRange(bodyLen + 1, logTime.length);
+            [chipAS addAttribute:NSFontAttributeName value:[UIFont systemFontOfSize:9 weight:UIFontWeightRegular] range:tr];
+            [chipAS addAttribute:NSForegroundColorAttributeName value:[UIColor colorWithRed:0.78 green:0.88 blue:0.80 alpha:1.0] range:tr];
+        }
+        self.chipLabel.attributedText = chipAS;
+
+        // 呼吸灯：任务进行中（含轮跳）绿灯闪烁，空闲灰灯常亮
+        self.blinkTick++;
+        BOOL chipRunning = manager.floatTaskRunning || manager.enableAutoPageLoop;
+        if (chipRunning) {
+            self.chipDot.backgroundColor = [UIColor colorWithRed:0.35 green:1.0 blue:0.48 alpha:1.0];
+            self.chipDot.alpha = (self.blinkTick % 2 == 0) ? 1.0 : 0.22;
+            self.chipDot.layer.shadowColor = [UIColor colorWithRed:0.35 green:1.0 blue:0.48 alpha:1.0].CGColor;
+            self.chipDot.layer.shadowOpacity = 0.9;
+            self.chipDot.layer.shadowRadius = 4;
+        } else {
+            self.chipDot.backgroundColor = [UIColor colorWithRed:0.55 green:0.60 blue:0.56 alpha:1.0];
+            self.chipDot.alpha = 0.9;
+            self.chipDot.layer.shadowOpacity = 0;
+        }
+
         [self.tableView reloadData];
     } @catch (__unused NSException *e) {
     }
