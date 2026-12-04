@@ -161,14 +161,9 @@ static void afLoopStartStopWithRoundDone(void) {
     afLoopClearState(YES);
 }
 
-// 启动轮跳（从森林页开始）
+// 启动轮跳 —— v3.6 起功能已移除，保留空函数避免悬空引用，绝不执行任何跳转
 static void afLoopStart(void) {
-    AntForestManager *m = [AntForestManager sharedInstance];
-    if (!m.enableAutoPageLoop || afLoopActive) return;
-    afLoopActive = YES;
-    afLoopIdx = -1;
-    [m recordStage:@"自动轮跳：启动，从蚂蚁森林开始"];
-    afLoopGoToPage(0);
+    // 自动轮跳已下线：不再跳页，避免把用户手开的能量雨等页面踢走
 }
 
 // 停止轮跳
@@ -1697,10 +1692,9 @@ static void installEarnEnergyCollector(id controller) {
     UIButton *patrolNew = [self settingsButtonWithTitle:@"新版保护地（大富翁）" detail:@"手动进入保护地后自动完成更多巡护步数任务" icon:@"dice.fill" action:nil];
     UISwitch *patrolNewSwitch = [[UISwitch alloc] init]; patrolNewSwitch.on = AntForestManager.sharedInstance.enableAutoPatrolNew; patrolNewSwitch.translatesAutoresizingMaskIntoConstraints = NO; [patrolNewSwitch addTarget:self action:@selector(toggleAutoPatrolNew:) forControlEvents:UIControlEventValueChanged]; [patrolNew addSubview:patrolNewSwitch];
     
-    UIButton *pageLoop = [self settingsButtonWithTitle:@"自动页面轮跳（实验）" detail:@"开启后自动依次跳转 森林→农场→庄园 做任务，一圈后停止；期间会切换支付宝页面。" icon:@"arrow.triangle.2.circlepath" action:nil];
-    UISwitch *pageLoopSwitch = [[UISwitch alloc] init]; pageLoopSwitch.on = AntForestManager.sharedInstance.enableAutoPageLoop; pageLoopSwitch.translatesAutoresizingMaskIntoConstraints = NO; [pageLoopSwitch addTarget:self action:@selector(toggleAutoPageLoop:) forControlEvents:UIControlEventValueChanged]; [pageLoop addSubview:pageLoopSwitch];
+    // v3.6：自动页面轮跳开关已移除（无差别跳页会踢走用户手开的能量雨等页面）
     
-    [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:farmTasks]; [contentView addSubview:manorTasks]; [contentView addSubview:patrolNew]; [contentView addSubview:pageLoop];
+    [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:farmTasks]; [contentView addSubview:manorTasks]; [contentView addSubview:patrolNew];
     [NSLayoutConstraint activateConstraints:@[
         [contentView.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor],
         [contentView.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor],
@@ -1720,8 +1714,7 @@ static void installEarnEnergyCollector(id controller) {
         [farmTasks.topAnchor constraintEqualToAnchor:aiFish.bottomAnchor constant:12], [farmTasks.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [farmTasks.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [farmTasks.heightAnchor constraintEqualToConstant:70],
         [manorTasks.topAnchor constraintEqualToAnchor:farmTasks.bottomAnchor constant:12], [manorTasks.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [manorTasks.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [manorTasks.heightAnchor constraintEqualToConstant:70],
         [patrolNew.topAnchor constraintEqualToAnchor:manorTasks.bottomAnchor constant:12], [patrolNew.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [patrolNew.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [patrolNew.heightAnchor constraintEqualToConstant:70],
-        [pageLoop.topAnchor constraintEqualToAnchor:patrolNew.bottomAnchor constant:12], [pageLoop.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [pageLoop.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [pageLoop.heightAnchor constraintEqualToConstant:70],
-        [pageLoop.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-24],
+        [patrolNew.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-24],
         
         [reviveSwitch.trailingAnchor constraintEqualToAnchor:revive.trailingAnchor constant:-18], [reviveSwitch.centerYAnchor constraintEqualToAnchor:revive.centerYAnchor],
         [earnSwitch.trailingAnchor constraintEqualToAnchor:earn.trailingAnchor constant:-18], [earnSwitch.centerYAnchor constraintEqualToAnchor:earn.centerYAnchor],
@@ -1732,7 +1725,6 @@ static void installEarnEnergyCollector(id controller) {
         [farmTasksSwitch.trailingAnchor constraintEqualToAnchor:farmTasks.trailingAnchor constant:-18], [farmTasksSwitch.centerYAnchor constraintEqualToAnchor:farmTasks.centerYAnchor],
         [manorTasksSwitch.trailingAnchor constraintEqualToAnchor:manorTasks.trailingAnchor constant:-18], [manorTasksSwitch.centerYAnchor constraintEqualToAnchor:manorTasks.centerYAnchor],
         [patrolNewSwitch.trailingAnchor constraintEqualToAnchor:patrolNew.trailingAnchor constant:-18], [patrolNewSwitch.centerYAnchor constraintEqualToAnchor:patrolNew.centerYAnchor],
-        [pageLoopSwitch.trailingAnchor constraintEqualToAnchor:pageLoop.trailingAnchor constant:-18], [pageLoopSwitch.centerYAnchor constraintEqualToAnchor:pageLoop.centerYAnchor],
     ]];
 }
 
@@ -1809,20 +1801,11 @@ static void installEarnEnergyCollector(id controller) {
 - (void)toggleAutoFarmTasks:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoFarmTasks = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoFarmTasks"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"芭芭农场 · 做任务集肥料已%@", sender.on ? @"开启" : @"关闭"]]; }
 - (void)toggleAutoManor:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoManor = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoManor"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"蚂蚁庄园 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
 - (void)toggleAutoPatrolNew:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoPatrolNew = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoPatrolNew"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"新版保护地（大富翁） · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
+// v3.6：轮跳开关 UI 已移除，此方法保留仅为兼容旧 nib/调用，强制关闭不再开启
 - (void)toggleAutoPageLoop:(UISwitch *)sender {
-    AntForestManager *m = AntForestManager.sharedInstance;
-    m.enableAutoPageLoop = sender.on;
-    [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoPageLoop"];
-    if (sender.on) {
-        m.loopStatus = @"准备启动";
-        [m recordStage:@"自动页面轮跳 · 已开启（2 秒后从森林开始）"];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            afLoopStart();
-        });
-    } else {
-        afLoopStop();
-        [m recordStage:@"自动页面轮跳 · 已关闭"];
-    }
+    sender.on = NO;
+    AntForestManager.sharedInstance.enableAutoPageLoop = NO;
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"enableAutoPageLoop"];
 }
 - (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
 
@@ -2593,18 +2576,11 @@ static void initializeManager(void) {
         probeAndRestoreForestBridge();
     };
     probeAndRestoreForestBridge();
-    // v3.4 自动轮跳：读取开关；农场专版下默认关闭（专版专注农场，不做跨页轮跳）
-#ifdef AF_FARM_ONLY
+    // v3.6：自动轮跳功能已移除（会无差别跳页、把用户手开的能量雨页踢走）。
+    // 强制关闭并清除旧开关值，确保升级后不再启动，也不再干扰任何页面。
     manager.enableAutoPageLoop = NO;
-#else
-    manager.enableAutoPageLoop = [defaults objectForKey:@"enableAutoPageLoop"] ? [defaults boolForKey:@"enableAutoPageLoop"] : NO;
-#endif
-    if (manager.enableAutoPageLoop) {
-        manager.loopStatus = @"准备启动";
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            afLoopStart();
-        });
-    }
+    [defaults removeObjectForKey:@"enableAutoPageLoop"];
+    manager.loopStatus = @"";
 #ifdef AF_FARM_ONLY
     // ===== 农场专版：编译期强制隔离 —— 只保留「收能量 + 芭芭农场」，其余任务模块全部关闭 =====
     // 所有任务判断点都读 manager 的这些开关属性，这里覆盖一次即全局生效。

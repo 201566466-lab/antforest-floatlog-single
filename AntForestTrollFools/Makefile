@@ -1,7 +1,7 @@
 SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
 CLANG := $(shell xcrun --sdk iphoneos --find clang)
 LIPO := $(shell xcrun --sdk iphoneos --find lipo)
-VERSION := v3.5.0
+VERSION := v3.6.0
 TARGET := build/AntForestPort-$(VERSION).dylib
 IOS14_TARGET := build/AntForestPort-$(VERSION)-iOS14.dylib
 FARM_TARGET := build/AntForestFarmOnly-$(VERSION).dylib

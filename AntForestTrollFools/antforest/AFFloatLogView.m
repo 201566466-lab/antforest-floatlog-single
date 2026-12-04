@@ -441,11 +441,7 @@ static CGFloat const kHeaderH   = 194.0;                     // 50 + 42 + 62 + 4
         } else {
             self.progLabel.text = @"任务空闲（进对应页面自动做）";
         }
-        // v3.4 自动轮跳：开启时进度栏显示轮跳状态，优先于普通任务进度
-        if (manager.enableAutoPageLoop) {
-            NSString *ls = manager.loopStatus.length ? manager.loopStatus : @"轮跳准备中";
-            self.progLabel.text = [NSString stringWithFormat:@"🔄 %@", ls];
-        }
+        // v3.6：自动轮跳已移除，进度栏只显示真实任务进度
         CGFloat ratio = (qt > 0) ? (CGFloat)qd / (CGFloat)qt : 0.0;
         if (!running && qt > 0 && qd >= qt) ratio = 1.0;
         CGRect pf = self.progFill.frame;
@@ -519,7 +515,7 @@ static CGFloat const kHeaderH   = 194.0;                     // 50 + 42 + 62 + 4
 
         // 呼吸灯：任务进行中（含轮跳）绿灯闪烁，空闲灰灯常亮
         self.blinkTick++;
-        BOOL chipRunning = manager.floatTaskRunning || manager.enableAutoPageLoop;
+        BOOL chipRunning = manager.floatTaskRunning;
         if (chipRunning) {
             self.chipDot.backgroundColor = [UIColor colorWithRed:0.35 green:1.0 blue:0.48 alpha:1.0];
             self.chipDot.alpha = (self.blinkTick % 2 == 0) ? 1.0 : 0.22;
