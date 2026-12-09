@@ -20,6 +20,10 @@ static BOOL hookMethod(Class cls, SEL selector, IMP replacement, IMP *original);
 static void tryAutoCollectWaterGift(void);
 static void reportWaterGiftTapResult(void);
 
+// 扫码→加好友→跳森林：探测辅助函数前向声明（定义在 isNoiseProbeLog 之后）
+static NSString *afScanProbeStringify(id obj);
+static BOOL afScanProbeIsInteresting(NSString *text);
+
 // 自动页面轮跳（v3.4）前向声明
 static void afLoopOnPageAppear(NSURL *url);       // 页面出现时通知调度器
 static void afLoopNotifyTaskIdle(void);           // 任务队列空闲时通知调度器
