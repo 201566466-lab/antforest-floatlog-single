@@ -2588,7 +2588,25 @@ static void initializeManager(void) {
     manager.enableAutoPageLoop = NO;
     [defaults removeObjectForKey:@"enableAutoPageLoop"];
     manager.loopStatus = @"";
-#ifdef AF_FARM_ONLY
+#ifdef AF_FRIEND_ONLY
+    // ===== 加好友探测专版：编译期强制隔离 —— 关闭所有自动任务，只留「扫码加好友探测通道」=====
+    // 探测通道独立于这些开关，始终工作；关掉任务避免干扰扫码/加好友流程、避免误触发跳转。
+    manager.enableAutoCollect      = NO;   // 自动收能量
+    manager.enableSelfCollect      = NO;
+    manager.enableAutoRain         = NO;   // 能量雨
+    manager.enableAutoEarn         = NO;   // 赚能量
+    manager.enableAutoRewardTasks  = NO;   // 领奖励 / 森林寻宝
+    manager.enableAutoAIFish       = NO;   // AI摸鱼
+    manager.enableAutoOceanTasks   = NO;   // 神奇海洋任务
+    manager.enableCleanOcean       = NO;   // 海洋清理
+    manager.enableAutoPatrol       = NO;   // 旧版保护地
+    manager.enableAutoPatrolNew    = NO;   // 新版保护地大富翁
+    manager.enableAutoManor        = NO;   // 蚂蚁庄园
+    manager.enableAutoFarmTasks    = NO;   // 芭芭农场
+    manager.enableAutoWater        = NO;   // 自动浇水
+    [manager clearScanProbeRecords];       // 每次启动清空上次探测，保证本次扫码数据干净
+    [manager recordStage:@"🎯 加好友探测专版已启用：所有自动任务已关闭，只记录扫码/加好友过程"];
+#elif defined(AF_FARM_ONLY)
     // ===== 农场专版：编译期强制隔离 —— 只保留「收能量 + 芭芭农场」，其余任务模块全部关闭 =====
     // 所有任务判断点都读 manager 的这些开关属性，这里覆盖一次即全局生效。
     manager.enableAutoRewardTasks  = NO;   // 领奖励 / 森林寻宝
@@ -2643,6 +2661,13 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
     originalViewDidAppear(self, _cmd, animated);
     [[AFStepSimulator shared] installAvailableHooks];
     NSURL *url = urlFromController(self);
+    // 探测版：记录扫码/加好友相关页面 URL（含 userId 参数，用于确认分享码结构）
+    @try {
+        NSString *urlStr = url.absoluteString;
+        if (afScanProbeIsInteresting(urlStr)) {
+            [[AntForestManager sharedInstance] recordScanProbe:[NSString stringWithFormat:@"[页面] %@", urlStr]];
+        }
+    } @catch (NSException *e) {}
     // v3.4 自动轮跳：页面出现时通知调度器（重置到达时间，防加载慢误判超时）
     afLoopOnPageAppear(url);
     
@@ -2900,6 +2925,36 @@ static inline BOOL isRelevantPluginURL(NSString *urlStr) {
 #endif
 #define AFProbeLog(...) do { if (ENABLE_PROBE_LOGS) NSLog(__VA_ARGS__); } while(0)
 
+#pragma mark - 扫码→加好友→跳森林：独立探测通道（真正生效的 hook 在 PortEntry）
+
+// 把 hook 收到的对象转成可记录的字符串
+static NSString *afScanProbeStringify(id obj) {
+    if (!obj) return @"";
+    @try {
+        if ([obj isKindOfClass:NSString.class]) return (NSString *)obj;
+        if ([NSJSONSerialization isValidJSONObject:obj]) {
+            NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+            if (d) return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+        }
+        return [obj description];
+    } @catch (NSException *e) { return @""; }
+}
+
+// 只记录与扫码/加好友/森林相关的关键内容，避免海量日志
+static BOOL afScanProbeIsInteresting(NSString *text) {
+    if (!text.length) return NO;
+    NSString *low = text.lowercaseString;
+    // 排除高频噪声（资源包、埋点、存储读写）
+    if (isNoiseProbeLog(text)) return NO;
+    NSArray *keys = @[@"operationtype", @"friend", @"addcontact", @"addfriend", @"contact",
+                      @"userid", @"apply", @"scan", @"qrcode", @"qr_code", @"home.html",
+                      @"247580", @"addus", @"relation", @"stranger", @"pushwindow"];
+    for (NSString *k in keys) {
+        if ([low containsString:k]) return YES;
+    }
+    return NO;
+}
+
 static const void *PortRPCOriginalIMPKey = &PortRPCOriginalIMPKey;
 static id portCallRPC(id self, SEL _cmd, id rpcConfig, id completeBlock) {
     @try {
@@ -2997,6 +3052,14 @@ static void portDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
         }
         if (!msgStr) msgStr = [msg description];
         
+        // 探测版：记录 JS→原生的关键调用（含 rpc operationType / pushWindow url / 加好友参数）
+        if (afScanProbeIsInteresting(msgStr)) {
+            [[AntForestManager sharedInstance] recordScanProbe:[NSString stringWithFormat:@"[JS→原生] %@", msgStr]];
+        }
+        if (afScanProbeIsInteresting(urlStr)) {
+            [[AntForestManager sharedInstance] recordScanProbe:[NSString stringWithFormat:@"[BridgeURL] %@", urlStr]];
+        }
+        
         if (msgStr.length) {
             static NSRegularExpression *opRegex = nil;
             static dispatch_once_t onceToken;
@@ -3089,6 +3152,14 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
         }
         return value;
     }
+
+    // 探测版：记录原生→JS 的关键回包（含好友/加人/userId/operationType）
+    @try {
+        NSString *respStr = afScanProbeStringify(value);
+        if (afScanProbeIsInteresting(respStr)) {
+            [[AntForestManager sharedInstance] recordScanProbe:[NSString stringWithFormat:@"[回包] %@", respStr]];
+        }
+    } @catch (NSException *e) {}
 
 #if ENABLE_PROBE_LOGS
     @try {
