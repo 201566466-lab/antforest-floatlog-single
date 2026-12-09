@@ -190,6 +190,11 @@ NS_ASSUME_NONNULL_BEGIN
 -(void)clearProbeLogs;
 @property (nonatomic, readonly) NSArray<NSString *> *probeRecords;
 
+// ── 扫码→加好友→自动跳对方森林：独立探测通道（探测版专用，不影响收能量）──
+-(void)recordScanProbe:(NSString *)line;             // 记录一条探测日志（自动去重+落文件）
+@property (nonatomic, readonly) NSArray<NSString *> *scanProbeRecords; // 读取探测日志（供导出）
+-(void)clearScanProbeRecords;                        // 清空探测日志
+
 // 任务中心：自动签到与领奖励
 -(void)queryVitalityTaskList;
 -(void)queryVitalityTaskListWithForce:(BOOL)force;

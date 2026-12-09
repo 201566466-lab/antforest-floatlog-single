@@ -2265,6 +2265,13 @@ static void installEarnEnergyCollector(id controller) {
         [fullOutput appendString:[probes componentsJoinedByString:@"\n\n"]];
     }
     
+    // 扫码→加好友→跳森林 探测版专用日志
+    NSArray *scanProbes = manager.scanProbeRecords;
+    if (scanProbes.count) {
+        [fullOutput appendFormat:@"\n\n========================================\n🎯 扫码加好友探测日志（共 %lu 条）\n========================================\n\n", (unsigned long)scanProbes.count];
+        [fullOutput appendString:[scanProbes componentsJoinedByString:@"\n"]];
+    }
+    
     UIPasteboard.generalPasteboard.string = fullOutput;
     [sender setImage:[UIImage systemImageNamed:@"checkmark"] forState:UIControlStateNormal];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

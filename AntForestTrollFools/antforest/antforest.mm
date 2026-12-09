@@ -31,6 +31,34 @@
 
 #import <UserNotifications/UserNotifications.h>
 
+#pragma mark - 扫码→加好友→跳对方森林：探测辅助（探测版专用）
+
+// 把 hook 收到的对象转成可记录的字符串（探测日志用）
+static NSString *afScanProbeStringify(id obj) {
+    if (!obj) return @"";
+    @try {
+        if ([obj isKindOfClass:NSString.class]) return (NSString *)obj;
+        if ([NSJSONSerialization isValidJSONObject:obj]) {
+            NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+            if (d) return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+        }
+        return [obj description];
+    } @catch (NSException *e) { return @""; }
+}
+
+// 是否是需要重点探测的内容（好友/加人/扫码/userId/森林首页）
+static BOOL afScanProbeIsInteresting(NSString *text) {
+    if (!text.length) return NO;
+    NSString *low = text.lowercaseString;
+    NSArray *keys = @[@"operationtype", @"friend", @"addcontact", @"addfriend", @"contact",
+                      @"userid", @"apply", @"scan", @"qrcode", @"qr_code", @"home.html",
+                      @"247580", @"addus", @"relation", @"stranger"];
+    for (NSString *k in keys) {
+        if ([low containsString:k]) return YES;
+    }
+    return NO;
+}
+
 // Objective-C runtime hooking using CaptainHook:
 //   1. declare class using CHDeclareClass()
 //   2. load class using CHLoadClass() or CHLoadLateClass() in CHConstructor
@@ -520,6 +548,10 @@ CHOptimizedMethod(1, self, void, H5WebViewController, viewDidAppear, _Bool,arg1)
         }
         if (url) {
             NSString *urlStr = url.absoluteString;
+            // 探测版：记录扫码/加好友相关页面 URL（含 userId 参数，用于确认分享码结构）
+            if (afScanProbeIsInteresting(urlStr)) {
+                [[AntForestManager sharedInstance] recordScanProbe:[NSString stringWithFormat:@"[页面] %@", urlStr]];
+            }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 [[AntForestManager sharedInstance] checkAndTriggerPageActionsForUrl:urlStr];
             });
@@ -534,6 +566,17 @@ CHDeclareClass(PSDJsBridge); // declare class
 // - (void)_doFlushMessageQueue:(id)arg1 url:(id)arg2;
 CHOptimizedMethod(2, self,void,PSDJsBridge,_doFlushMessageQueue,id,arg1,url,id,arg2) {
     CHSuper(2, PSDJsBridge,_doFlushMessageQueue,arg1,url,arg2);
+    // 探测版：记录 JS→原生的关键调用（含 rpc operationType / pushWindow url / 加好友参数）
+    @try {
+        NSString *jsMsg = afScanProbeStringify(arg1);
+        if (afScanProbeIsInteresting(jsMsg)) {
+            [[AntForestManager sharedInstance] recordScanProbe:[NSString stringWithFormat:@"[JS→原生] %@", jsMsg]];
+        }
+        NSString *bridgeUrl = afScanProbeStringify(arg2);
+        if (afScanProbeIsInteresting(bridgeUrl)) {
+            [[AntForestManager sharedInstance] recordScanProbe:[NSString stringWithFormat:@"[BridgeURL] %@", bridgeUrl]];
+        }
+    } @catch (NSException *e) {}
     if ([arg2 isKindOfClass:[NSString class]]) {
         [[AntForestManager sharedInstance] registerBridge:self withUrl:(NSString *)arg2];
     } else {
@@ -543,6 +586,13 @@ CHOptimizedMethod(2, self,void,PSDJsBridge,_doFlushMessageQueue,id,arg1,url,id,a
 
 // - (id)transformResponseData:(id)arg1;
 CHOptimizedMethod(1, self,id,PSDJsBridge,transformResponseData,id,arg1) {
+    // 探测版：记录原生→JS 的关键回包（含好友/加人/userId/operationType）
+    @try {
+        NSString *respStr = afScanProbeStringify(arg1);
+        if (afScanProbeIsInteresting(respStr)) {
+            [[AntForestManager sharedInstance] recordScanProbe:[NSString stringWithFormat:@"[回包] %@", respStr]];
+        }
+    } @catch (NSException *e) {}
     [[AntForestManager sharedInstance] registerBridge:self withUrl:nil];
     //拦截返回数据判断
     [[AntForestManager sharedInstance] matchFriendIdAndBubbles:arg1];

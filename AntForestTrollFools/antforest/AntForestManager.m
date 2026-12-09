@@ -1184,6 +1184,89 @@ static BOOL isNoiseProbeLog(NSString *log) {
 #endif
 }
 
+#pragma mark - 扫码→加好友→跳对方森林：独立探测通道（探测版专用）
+
+// 探测日志独立于 ENABLE_PROBE_LOGS 全量探针；始终开启，只记录扫码/加好友/URL 相关关键事件。
+// 写入沙盒 Documents/AntForestScanProbe.log，并同步内存数组，供「复制日志」按钮导出。
+static NSMutableArray<NSString *> *afScanProbeRecords = nil;
+static NSMutableSet<NSString *> *afScanProbeSeen = nil;
+static NSInteger const afScanProbeMax = 400;
+
+static NSString *afScanProbeFilePath(void) {
+    NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return [docPath stringByAppendingPathComponent:@"AntForestScanProbe.log"];
+}
+
+// 单一初始化入口：从文件恢复历史记录，并把去掉时间戳的正文加入去重集合
+static void afScanProbeEnsureInit(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        afScanProbeRecords = [NSMutableArray array];
+        afScanProbeSeen = [NSMutableSet set];
+        @try {
+            NSString *content = [NSString stringWithContentsOfFile:afScanProbeFilePath() encoding:NSUTF8StringEncoding error:nil];
+            if (content.length) {
+                for (NSString *l in [content componentsSeparatedByString:@"\n"]) {
+                    NSString *trim = [l stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (!trim.length) continue;
+                    [afScanProbeRecords addObject:trim];
+                    // 文件里存的是纯正文（无时间戳），直接作为去重 key
+                    [afScanProbeSeen addObject:trim];
+                }
+            }
+        } @catch (NSException *e) {}
+    });
+}
+
+- (void)recordScanProbe:(NSString *)line {
+    if (!line.length) return;
+    afScanProbeEnsureInit();
+    // 截断超长内容（回包 JSON 可能很大），保留足够定位的头部
+    NSString *text = line;
+    if (text.length > 1200) text = [[text substringToIndex:1200] stringByAppendingString:@"…(截断)"];
+    // 去重 key 用正文；内容相同只记一次，避免刷屏
+    @synchronized (afScanProbeRecords) {
+        if ([afScanProbeSeen containsObject:text]) return;
+        [afScanProbeSeen addObject:text];
+        NSString *entry = [NSString stringWithFormat:@"[%@] %@", getCurrentDateTimeString(), text];
+        [afScanProbeRecords addObject:entry];
+        while (afScanProbeRecords.count > afScanProbeMax) {
+            [afScanProbeRecords removeObjectAtIndex:0];
+        }
+    }
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        @try {
+            NSString *path = afScanProbeFilePath();
+            NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+            if (!handle) {
+                [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
+                handle = [NSFileHandle fileHandleForWritingAtPath:path];
+            }
+            [handle seekToEndOfFile];
+            [handle writeData:[[text stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+            [handle closeFile];
+        } @catch (NSException *e) {}
+    });
+}
+
+- (NSArray<NSString *> *)scanProbeRecords {
+    afScanProbeEnsureInit();
+    @synchronized (afScanProbeRecords) {
+        return afScanProbeRecords.count ? [afScanProbeRecords copy] : @[];
+    }
+}
+
+- (void)clearScanProbeRecords {
+    afScanProbeEnsureInit();
+    @synchronized (afScanProbeRecords) {
+        [afScanProbeRecords removeAllObjects];
+        [afScanProbeSeen removeAllObjects];
+    }
+    @try {
+        [[NSFileManager defaultManager] removeItemAtPath:afScanProbeFilePath() error:nil];
+    } @catch (NSException *e) {}
+}
+
 static dispatch_source_t sBackgroundPulseTimer = nil;
 
 -(void)ensureBackgroundPulseTimer {
