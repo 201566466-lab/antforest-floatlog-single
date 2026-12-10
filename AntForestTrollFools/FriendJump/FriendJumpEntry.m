@@ -55,6 +55,10 @@ static BOOL sFJFriendFound = NO;           // 是否在回包里确认「已是�
 static id sFJCurrentBridge = nil;          // 最近活跃的 bridge（用于精准定位当前 webview 注入）
 static BOOL sFJTargetLocked = NO;          // 目标是否已锁定。锁定后任何回包/URL 都不得覆盖，直到新扫码会话
 
+#pragma mark - 已有好友资料页（v5.2）：手动点按钮进对方森林，不自动跳
+static NSString *sFJProfileUserId = nil;   // 当前打开的「好友资料页」上的好友 userId
+static NSString *sFJProfileURL = nil;      // 资料页原始 URL（仅用于日志/排查）
+
 #pragma mark - 自动浇水状态（v5.0，全部独立，状态机与全能版隔离）
 static BOOL sFJWaterRunning = NO;
 static BOOL sFJWaterAwaitingHome = NO;
@@ -382,6 +386,39 @@ static void fjUpdateTargetFromPageURL(NSString *urlStr) {
     sFJTargetLocked = YES;
 }
 
+// 【v5.2】已有好友资料页：从当前页面 URL 抓 userId，只用于「手动点按钮」，绝不自动跳。
+// 排除森林页/扫码页，避免把收能量遍历或分享码对象误当成资料页好友。
+static void fjUpdateProfileTargetFromURL(NSString *urlStr) {
+    if (!urlStr.length) return;
+    // BridgeURL 走 fjStringify，可能带 JSON 引号；先剥掉再解析 query
+    if (urlStr.length > 2 && [urlStr hasPrefix:@"\""] && [urlStr hasSuffix:@"\""]) {
+        urlStr = [urlStr substringWithRange:NSMakeRange(1, urlStr.length - 2)];
+    }
+    NSString *low = urlStr.lowercaseString;
+    if ([low containsString:@"friendhome.html"]) return;
+    if ([low containsString:@"fxyoushangjiao"]) return;
+    if ([low containsString:@"/antforest/"]) return;
+    NSString *uid = fjQueryValue(urlStr, @"userId") ?: fjQueryValue(urlStr, @"user_id") ?: fjQueryValue(urlStr, @"uid");
+    if (!uid.length) return;
+    // 支付宝 userId 基本都是 2088 开头的 16~20 位数字，明显不符的不认
+    BOOL digits = YES;
+    for (NSInteger i = 0; i < uid.length; i++) {
+        unichar c = [uid characterAtIndex:i];
+        if (c < '0' || c > '9') { digits = NO; break; }
+    }
+    if (!digits || uid.length < 8 || uid.length > 24) return;
+    if (![uid isEqualToString:sFJProfileUserId]) {
+        sFJProfileUserId = [uid copy];
+        sFJProfileURL = [urlStr copy];
+        fjRecord([NSString stringWithFormat:@"[资料页] 👤 识别到好友 userId=%@（手动点按钮进森林，不会自动跳）", uid]);
+    }
+}
+
+// 面板用：当前可用的手动目标（分享码对象优先，否则用资料页好友）
+static NSString *fjManualTargetUserId(void) {
+    return sFJPendingUserId.length ? sFJPendingUserId : sFJProfileUserId;
+}
+
 // 从回包里确认「某 userId 已是好友」isMyFriend=1（contactsDicArray）
 static BOOL fjIsFriendConfirmed(NSString *resp, NSString *userId) {
     if (!resp.length || !userId.length) return NO;
@@ -491,6 +528,51 @@ static void fjJumpToFriendHome(void) {
     fjRecord([NSString stringWithFormat:@"[跳转] ✅ 已跳转对方森林 userId=%@ shareId=%@", friendId, shareId ?: @"(无)"]);
     // 【v5.0】跳进对方森林后自动浇水（延迟 2.5s 等页面/bridge 就绪）
     fjScheduleAutoWater(friendId);
+}
+
+static void fjScheduleAutoWater(NSString *uid); // 前向声明（下面定义）
+
+// 【v5.2】已有好友：从资料页手动进对方森林，不依赖分享码/shareId，不自动跳。
+// URL 用森林页固定入口 + 资料页识别到的 userId（分享码只是来源参数，普通入口不需要）。
+static void fjJumpToProfileFriend(void) {
+    NSString *uid = sFJProfileUserId;
+    if (!uid.length) {
+        fjRecord(@"[资料页] 未识别到好友 userId，请先打开这位好友的资料页再点按钮");
+        return;
+    }
+    id controller = nil;
+    id contentView = [sFJCurrentBridge respondsToSelector:@selector(contentView)] ? ((id (*)(id, SEL))objc_msgSend)(sFJCurrentBridge, @selector(contentView)) : nil;
+    for (NSString *name in @[@"rvkViewController", @"psdViewController"]) {
+        SEL sel = NSSelectorFromString(name);
+        if ([contentView respondsToSelector:sel]) { controller = ((id (*)(id, SEL))objc_msgSend)(contentView, sel); if (controller) break; }
+    }
+    NSString *curUrl = fjURLFromController(controller).absoluteString ?: @"";
+    if (fjAlreadyOnFriendHome(curUrl, uid)) {
+        fjRecord([NSString stringWithFormat:@"[资料页] 已在 %@ 的森林，直接浇水", uid]);
+        fjScheduleAutoWater(uid);
+        return;
+    }
+    if (fjIsProtectedPage(curUrl)) {
+        fjRecord(@"[资料页] 当前是受保护页面(能量雨/PK)，放弃跳转");
+        return;
+    }
+    NSString *url = [NSString stringWithFormat:
+        @"https://render.alipay.com/p/yuyan/180020010001247580/friendHome.html?caprMode=sync&source=ANTFOREST&userId=%@", uid];
+    NSString *escaped = [url stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
+    NSString *js = [NSString stringWithFormat:
+        @"(()=>{try{if(window.AlipayJSBridge&&window.AlipayJSBridge.call){"
+        "window.AlipayJSBridge.call('pushWindow',{url:'%@',animated:true});"
+        "}}catch(e){console.log('FriendJump err',e);}})();", escaped];
+    id webview = fjWebViewForBridge(sFJCurrentBridge);
+    if (!webview) {
+        fjRecord(@"[资料页] 未定位到当前 webview，放弃（不遍历全 App）");
+        return;
+    }
+    SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, nil);
+    fjRecord([NSString stringWithFormat:@"[资料页] ✅ 已跳转好友森林 userId=%@", uid]);
+    fjScheduleAutoWater(uid);
 }
 
 #pragma mark - 自动浇水状态机（queryFriendHome → queryMiscInfo → transferEnergy ×N → waterReminder）
@@ -764,7 +846,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林·浇水 v5.1";
+    title.text = @"🎯 加好友·进森林·浇水 v5.2";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -902,27 +984,35 @@ static void fjShowPanel(void) {
     waterNowBtn.backgroundColor = [UIColor colorWithRed:0.10 green:0.55 blue:0.65 alpha:1.0];
     waterNowBtn.layer.cornerRadius = 8;
     [waterNowBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        NSString *uid = fjManualTargetUserId();
         fjClosePanel();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            fjWaterStartForTarget(sFJPendingUserId);
+            fjWaterStartForTarget(uid);
         });
     }] forControlEvents:UIControlEventTouchUpInside];
     [setBox addSubview:waterNowBtn];
 
-    // 手动兜底：加完好友若自动跳转没触发，点这里直接进入对方森林
+    // 【v5.2】手动入口：分享码对象走原跳转；已有好友资料页对象走新跳转（进森林后自动浇水）
     UIButton *jumpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     jumpBtn.frame = CGRectMake(14, h - 104, w - 28, 42);
-    [jumpBtn setTitle:@"➡️ 进入对方森林" forState:UIControlStateNormal];
+    NSString *manualTarget = fjManualTargetUserId();
+    NSString *jumpTitle = sFJPendingUserId.length ? @"➡️ 进入对方森林" : @"➡️ 进TA森林并浇水";
+    if (manualTarget.length >= 4) {
+        jumpTitle = [jumpTitle stringByAppendingFormat:@" ···%@", [manualTarget substringFromIndex:manualTarget.length - 4]];
+    }
+    [jumpBtn setTitle:jumpTitle forState:UIControlStateNormal];
     jumpBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
     [jumpBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     jumpBtn.backgroundColor = [UIColor colorWithRed:0.85 green:0.45 blue:0.10 alpha:1.0];
     jumpBtn.layer.cornerRadius = 10;
+    BOOL fromShareCode = sFJPendingUserId.length > 0;
     [jumpBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
         // 清掉去重，允许手动再次触发
         @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeAllObjects]; }
         fjClosePanel();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            fjJumpToFriendHome();
+            if (fromShareCode) fjJumpToFriendHome();
+            else fjJumpToProfileFriend();
         });
     }] forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:jumpBtn];
@@ -1042,12 +1132,21 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
         }
         // 【v4.3】严格从当前页面 URL 锁定分享码对象（不碰收能量回包）
         fjUpdateTargetFromPageURL(urlStr);
+        // 【v5.2】已有好友资料页识别（只记目标，不自动跳）
+        fjUpdateProfileTargetFromURL(urlStr);
     } @catch (NSException *e) {}
     fjAddButton(self);
 }
 
 static void fjDTViewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (origFJDTVDA) origFJDTVDA(self, _cmd, animated);
+    @try {
+        NSString *urlStr = fjURLFromController(self).absoluteString;
+        if (urlStr.length) {
+            fjUpdateProfileTargetFromURL(urlStr);
+            if (fjInteresting(urlStr)) fjRecord([NSString stringWithFormat:@"[页面] %@", urlStr]);
+        }
+    } @catch (NSException *e) {}
     fjAddButton(self);
 }
 
@@ -1088,6 +1187,8 @@ static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
         if (fjInteresting(urlStr)) fjRecord([NSString stringWithFormat:@"[BridgeURL] %@", urlStr]);
         // 【v4.3】BridgeURL 是当前打开的页面 URL，可靠；走严格函数（带 fxyoushangjiao 约束）
         fjUpdateTargetFromPageURL(urlStr);
+        // 【v5.2】已有好友资料页识别（同样只记目标，不自动跳）
+        fjUpdateProfileTargetFromURL(urlStr);
         // msgStr 里可能含多个 pushWindow（含收能量遍历），不从中抓 userId，避免污染目标
     } @catch (NSException *e) {}
     if (origFJFlush) origFJFlush(self, _cmd, msg, url);
@@ -1118,7 +1219,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友进森林插件 v5.1 已加载（自动进入+自动浇水+提醒一次，独立版）");
+        fjRecord(@"🚀 加好友进森林插件 v5.2 已加载（新好友自动跳+已有好友资料页手动跳+自动浇水，独立版）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1170,6 +1271,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v5.1 installed (auto-jump + auto-water + single reminder, independent).");
+        NSLog(@"[FriendJump] v5.2 installed (auto-jump new friend + manual profile jump + auto-water, independent).");
     }
 }
