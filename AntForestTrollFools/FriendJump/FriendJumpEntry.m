@@ -61,6 +61,7 @@ static NSInteger sFJAutoJumpTickCount = 0;  // 已轮询次数（每次 1s，最
 static NSInteger const FJAutoJumpMaxTicks = 90;
 static void fjStartAutoJumpTimer(NSString *uid);   // 前向声明
 static void fjStopAutoJumpTimer(void);
+static void fjRefreshButtonLook(void);             // 【v6.4】锁定目标后按钮换"可跳"外观
 
 static NSString *fjNow(void) {
     NSDateFormatter *f = [[NSDateFormatter alloc] init];
@@ -231,6 +232,8 @@ static void fjUpdateTargetFromPageURL(NSString *urlStr) {
         fjRecord([NSString stringWithFormat:@"[目标] 🎯 锁定对方 userId=%@", uid]);
         // 【v6.3】启动定时兜底：即使回包识别不到 isMyFriend，也会自动跳
         fjStartAutoJumpTimer(uid);
+        // 【v6.4】按钮变绿箭头 = 点我就进对方森林
+        dispatch_async(dispatch_get_main_queue(), ^{ fjRefreshButtonLook(); });
     }
     NSString *sid = fjQueryValue(urlStr, @"shareId");
     if (sid.length) sFJPendingShareId = sid;
@@ -445,7 +448,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v6.3";
+    title.text = @"🎯 加好友·进森林 v6.4";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -577,6 +580,75 @@ static void fjHandlePan(id self, SEL _cmd, UIPanGestureRecognizer *gesture) {
     }
 }
 
+#pragma mark - 【v6.4】一键跳转（点按钮直接进对方森林，长按才看日志）
+
+// 轻提示：屏幕下方浮一个短句，1.2s 自动消失
+static void fjToast(NSString *text) {
+    UIWindow *win = fjKeyWindow();
+    if (!win || !text.length) return;
+    UILabel *lb = [[UILabel alloc] init];
+    lb.tag = 942208;
+    lb.text = text;
+    lb.textColor = UIColor.whiteColor;
+    lb.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    lb.textAlignment = NSTextAlignmentCenter;
+    lb.numberOfLines = 0;
+    lb.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.82];
+    lb.layer.cornerRadius = 10;
+    lb.clipsToBounds = YES;
+    CGSize maxSize = CGSizeMake(win.bounds.size.width - 80, 200);
+    CGRect r = [text boundingRectWithSize:maxSize options:NSStringDrawingUsesLineFragmentOrigin
+                               attributes:@{NSFontAttributeName: lb.font} context:nil];
+    CGFloat tw = MIN(r.size.width + 28, win.bounds.size.width - 60);
+    CGFloat th = r.size.height + 18;
+    lb.frame = CGRectMake((win.bounds.size.width - tw) / 2, win.bounds.size.height * 0.72, tw, th);
+    [win addSubview:lb];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.25 animations:^{ lb.alpha = 0; } completion:^(BOOL f) { [lb removeFromSuperview]; }];
+    });
+}
+
+// 按钮外观：锁定目标后变"绿色箭头=点我就跳"；未锁定保持蓝色小人
+static void fjRefreshButtonLook(void) {
+    UIWindow *win = fjKeyWindow();
+    UIButton *btn = (UIButton *)[win viewWithTag:FJButtonTag];
+    if (!btn) return;
+    BOOL ready = (sFJPendingUserId.length > 0);
+    UIImage *img = ready ? [UIImage systemImageNamed:@"arrow.right.circle.fill"]
+                         : [UIImage systemImageNamed:@"person.crop.circle.badge.plus"];
+    if (!img) img = ready ? [UIImage systemImageNamed:@"arrow.right.circle"]
+                          : [UIImage systemImageNamed:@"person.add"];
+    [btn setImage:img forState:UIControlStateNormal];
+    btn.backgroundColor = ready ? [UIColor colorWithRed:0.12 green:0.62 blue:0.34 alpha:0.95]  // 绿=可跳
+                                : [UIColor colorWithRed:0.10 green:0.45 blue:0.85 alpha:0.95]; // 蓝=待扫码
+}
+
+// 单击：锁定了就直接跳（一键）；没锁定就开面板提示先扫码
+static void fjQuickJump(void) {
+    if (!sFJPendingUserId.length) {
+        fjToast(@"请先扫好友的蚂蚁森林分享码");
+        fjShowPanel();
+        return;
+    }
+    // 清去重，允许用户主动再跳一次
+    if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
+    @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeAllObjects]; }
+    fjStopAutoJumpTimer();
+    fjToast([NSString stringWithFormat:@"正在进入对方森林 ···%@",
+             sFJPendingUserId.length >= 4 ? [sFJPendingUserId substringFromIndex:sFJPendingUserId.length - 4] : sFJPendingUserId]);
+    UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [h impactOccurred];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        fjJumpToFriendHome();
+    });
+}
+
+// 长按：开日志面板
+static void fjHandleLongPress(id self, SEL _cmd, UILongPressGestureRecognizer *gesture) {
+    (void)self; (void)_cmd;
+    if (gesture.state == UIGestureRecognizerStateBegan) fjShowPanel();
+}
+
 static void fjAddButton(id controller) {
     UIWindow *win = fjKeyWindow();
     if (!win) return;
@@ -605,7 +677,8 @@ static void fjAddButton(id controller) {
     if (!img) img = [UIImage systemImageNamed:@"person.add"];
     [button setImage:img forState:UIControlStateNormal];
     [win addSubview:button];
-    [button addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) { fjShowPanel(); }] forControlEvents:UIControlEventTouchUpInside];
+    // 【v6.4】单击=一键跳转；长按=看日志
+    [button addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) { fjQuickJump(); }] forControlEvents:UIControlEventTouchUpInside];
 
     CGFloat sx = [[NSUserDefaults standardUserDefaults] floatForKey:FJButtonXKey];
     CGFloat sy = [[NSUserDefaults standardUserDefaults] floatForKey:FJButtonYKey];
@@ -615,8 +688,15 @@ static void fjAddButton(id controller) {
     if (!class_getInstanceMethod(wc, @selector(fjHandlePan:))) {
         class_addMethod(wc, @selector(fjHandlePan:), (IMP)fjHandlePan, "v@:@");
     }
+    if (!class_getInstanceMethod(wc, @selector(fjHandleLongPress:))) {
+        class_addMethod(wc, @selector(fjHandleLongPress:), (IMP)fjHandleLongPress, "v@:@");
+    }
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:win action:@selector(fjHandlePan:)];
     [button addGestureRecognizer:pan];
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:win action:@selector(fjHandleLongPress:)];
+    lp.minimumPressDuration = 0.55;
+    [button addGestureRecognizer:lp];
+    fjRefreshButtonLook();
 }
 
 #pragma mark - Hook（全部调用 original，链式共存）
@@ -723,7 +803,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友进森林插件 v6.3 已加载（扫码加好友→自动进对方森林，定时兜底+放宽识别）");
+        fjRecord(@"🚀 加好友进森林插件 v6.4 已加载（扫码后点按钮一键进对方森林，长按看日志）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -760,7 +840,8 @@ static void fjInstall(void) {
                         if (!img) img = [UIImage systemImageNamed:@"person.add"];
                         [button setImage:img forState:UIControlStateNormal];
                         [win addSubview:button];
-                        [button addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) { fjShowPanel(); }] forControlEvents:UIControlEventTouchUpInside];
+                        // 【v6.4】单击=一键跳转；长按=看日志
+                        [button addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) { fjQuickJump(); }] forControlEvents:UIControlEventTouchUpInside];
                         CGFloat sx = [[NSUserDefaults standardUserDefaults] floatForKey:FJButtonXKey];
                         CGFloat sy = [[NSUserDefaults standardUserDefaults] floatForKey:FJButtonYKey];
                         if (sx > 0 && sy > 0) button.center = CGPointMake(sx * win.bounds.size.width, sy * win.bounds.size.height);
@@ -768,13 +849,20 @@ static void fjInstall(void) {
                         if (!class_getInstanceMethod(wc, @selector(fjHandlePan:))) {
                             class_addMethod(wc, @selector(fjHandlePan:), (IMP)fjHandlePan, "v@:@");
                         }
+                        if (!class_getInstanceMethod(wc, @selector(fjHandleLongPress:))) {
+                            class_addMethod(wc, @selector(fjHandleLongPress:), (IMP)fjHandleLongPress, "v@:@");
+                        }
                         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:win action:@selector(fjHandlePan:)];
                         [button addGestureRecognizer:pan];
+                        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:win action:@selector(fjHandleLongPress:)];
+                        lp.minimumPressDuration = 0.55;
+                        [button addGestureRecognizer:lp];
+                        fjRefreshButtonLook();
                     }
                 }
             });
         }];
 
-        NSLog(@"[FriendJump] v6.3 installed (auto-jump with polling fallback, independent).");
+        NSLog(@"[FriendJump] v6.4 installed (one-tap jump, long-press for log, independent).");
     }
 }
