@@ -55,6 +55,13 @@ static BOOL sFJFriendFound = NO;           // 是否在回包里确认「已是�
 static id sFJCurrentBridge = nil;          // 最近活跃的 bridge（用于精准定位当前 webview 注入）
 static BOOL sFJTargetLocked = NO;          // 目标是否已锁定。锁定后任何回包/URL 都不得覆盖，直到新扫码会话
 
+// 【v6.3】自动跳转兜底：锁定目标后起一个定时轮询，即使回包没识别到 isMyFriend 也能自动跳
+static dispatch_source_t sFJAutoJumpTimer = nil;
+static NSInteger sFJAutoJumpTickCount = 0;  // 已轮询次数（每次 1s，最多 90s）
+static NSInteger const FJAutoJumpMaxTicks = 90;
+static void fjStartAutoJumpTimer(NSString *uid);   // 前向声明
+static void fjStopAutoJumpTimer(void);
+
 static NSString *fjNow(void) {
     NSDateFormatter *f = [[NSDateFormatter alloc] init];
     f.dateFormat = @"HH:mm:ss";
@@ -222,6 +229,8 @@ static void fjUpdateTargetFromPageURL(NSString *urlStr) {
         sFJFriendFound = NO;
         @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeAllObjects]; } // 换人后允许重新跳
         fjRecord([NSString stringWithFormat:@"[目标] 🎯 锁定对方 userId=%@", uid]);
+        // 【v6.3】启动定时兜底：即使回包识别不到 isMyFriend，也会自动跳
+        fjStartAutoJumpTimer(uid);
     }
     NSString *sid = fjQueryValue(urlStr, @"shareId");
     if (sid.length) sFJPendingShareId = sid;
@@ -231,16 +240,24 @@ static void fjUpdateTargetFromPageURL(NSString *urlStr) {
     sFJTargetLocked = YES;
 }
 
-// 从回包里确认「某 userId 已是好友」isMyFriend=1（contactsDicArray）
+// 从回包里确认「某 userId 已是好友」（contactsDicArray）
+// 【v6.3】放宽：支付宝回包里 isMyFriend 可能是 "1" / 1 / true，且字段顺序不固定，
+// 在 userId 前后各 600 字符内找 isMyFriend 且值为真，兼容多种写法与转义。
 static BOOL fjIsFriendConfirmed(NSString *resp, NSString *userId) {
     if (!resp.length || !userId.length) return NO;
-    // 找到含该 userID 的字典片段，检查其中 isMyFriend=1
     NSRange u = [resp rangeOfString:userId];
     if (u.location == NSNotFound) return NO;
-    NSUInteger from = u.location;
-    NSUInteger to = MIN(resp.length, u.location + 400);
+    NSUInteger from = u.location > 600 ? u.location - 600 : 0;
+    NSUInteger to = MIN(resp.length, u.location + 600);
     NSString *seg = [resp substringWithRange:NSMakeRange(from, to - from)];
-    return [seg rangeOfString:@"\"isMyFriend\":\"1\""].location != NSNotFound;
+    // 兼容转义形式：把 \" 归一成 "
+    NSString *norm = [seg stringByReplacingOccurrencesOfString:@"\\\"" withString:@"\""];
+    NSArray *yesForms = @[@"\"isMyFriend\":\"1\"", @"\"isMyFriend\":1", @"\"isMyFriend\":true",
+                          @"isMyFriend\\\":\\\"1", @"isMyFriend\":\"1", @"isMyFriend\":\"1"];
+    for (NSString *form in yesForms) {
+        if ([norm rangeOfString:form].location != NSNotFound) return YES;
+    }
+    return NO;
 }
 
 // 递归找 webview（限定在某个 controller 内，不遍历全 App）
@@ -337,6 +354,46 @@ static void fjJumpToFriendHome(void) {
     fjRecord([NSString stringWithFormat:@"[跳转] ✅ 已跳转对方森林 userId=%@ shareId=%@", friendId, shareId ?: @"(无)"]);
 }
 
+#pragma mark - 自动跳转兜底定时器（v6.3）
+
+static void fjStopAutoJumpTimer(void) {
+    if (sFJAutoJumpTimer) {
+        dispatch_source_cancel(sFJAutoJumpTimer);
+        sFJAutoJumpTimer = nil;
+    }
+    sFJAutoJumpTickCount = 0;
+}
+
+// 锁定目标后启动：每秒尝试一次自动跳转，直到跳成功 / 目标变化 / 超时 90s。
+// 这样即使 isMyFriend 回包没被识别（支付宝改了格式），也能自动进对方森林。
+static void fjStartAutoJumpTimer(NSString *uid) {
+    fjStopAutoJumpTimer();
+    if (!uid.length || !fjAutoJumpEnabled()) return;
+    sFJAutoJumpTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (!sFJAutoJumpTimer) return;
+    dispatch_source_set_timer(sFJAutoJumpTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                              (int64_t)(1.0 * NSEC_PER_SEC), 0);
+    dispatch_source_set_event_handler(sFJAutoJumpTimer, ^{
+        sFJAutoJumpTickCount++;
+        // 目标失效 / 开关关闭 / 超时 → 停
+        if (!sFJTargetLocked || !sFJPendingUserId.length || !fjAutoJumpEnabled() ||
+            sFJAutoJumpTickCount > FJAutoJumpMaxTicks) {
+            fjStopAutoJumpTimer();
+            return;
+        }
+        // 已跳过（用户手动点了、或回包触发过了）→ 停
+        NSString *key = [NSString stringWithFormat:@"%@|%@", sFJPendingUserId, sFJPendingShareId ?: @""];
+        @synchronized (sFJJumpedKeys) {
+            if ([sFJJumpedKeys containsObject:key]) { fjStopAutoJumpTimer(); return; }
+        }
+        if (sFJAutoJumpTickCount % 5 == 0) {
+            fjRecord([NSString stringWithFormat:@"[跳转] 等待加好友… %lds（回包未识别到好友，走定时兜底）", (long)sFJAutoJumpTickCount]);
+        }
+        fjJumpToFriendHome();
+    });
+    dispatch_resume(sFJAutoJumpTimer);
+}
+
 #pragma mark - 独立悬浮小按钮 + 日志面板
 
 static UIWindow *fjKeyWindow(void) {
@@ -388,7 +445,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v6.2";
+    title.text = @"🎯 加好友·进森林 v6.3";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -580,6 +637,7 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
             if (sid.length) {
                 // 【v4.3】新一次扫码：只有 shareId 真的变了才清空旧目标，避免把本次目标误清
                 if (![sid isEqualToString:sFJPendingShareId]) {
+                    fjStopAutoJumpTimer();  // 【v6.3】新会话先停掉上一次的兜底定时器
                     sFJPendingUserId = nil;
                     sFJPendingHomeURL = nil;
                     sFJFriendFound = NO;
@@ -613,6 +671,7 @@ static id fjTransformResponseData(id self, SEL _cmd, id value) {
         if (sFJTargetLocked && sFJPendingUserId.length && fjIsFriendConfirmed(resp, sFJPendingUserId)) {
             if (!sFJFriendFound) {
                 sFJFriendFound = YES;
+                fjStopAutoJumpTimer();  // 【v6.3】回包已确认好友，停掉兜底定时器，交给下面的跳转
                 if (fjAutoJumpEnabled()) {
                     fjRecord([NSString stringWithFormat:@"[好友] 目标 %@ 已是好友，准备跳转", sFJPendingUserId]);
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -664,7 +723,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友进森林插件 v6.2 已加载（扫码加好友→自动进对方森林，半屏面板）");
+        fjRecord(@"🚀 加好友进森林插件 v6.3 已加载（扫码加好友→自动进对方森林，定时兜底+放宽识别）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -716,6 +775,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v6.2 installed (auto-jump only, half-screen panel, independent).");
+        NSLog(@"[FriendJump] v6.3 installed (auto-jump with polling fallback, independent).");
     }
 }
