@@ -294,14 +294,15 @@ static void fjJumpToFriendHome(void) {
     // 【v4.3】优先用支付宝自己拼好的完整 URL（shareId 编码正确）；没有才手工兜底拼
     NSString *url = sFJPendingHomeURL.length ? sFJPendingHomeURL :
         [NSString stringWithFormat:@"https://render.alipay.com/p/yuyan/180020010001247580/friendHome.html?caprMode=sync&source=fxyoushangjiao&shareId=%@&userId=%@", shareId ?: @"", friendId];
-    // 用 JSON 序列化 URL，避免 URL 中的引号/反斜杠破坏 JS 字符串字面量
-    NSData *urlJson = [NSJSONSerialization dataWithJSONObject:url options:0 error:nil];
-    NSString *urlJsLiteral = urlJson ? [[NSString alloc] initWithData:urlJson encoding:NSUTF8StringEncoding] :
-        [NSString stringWithFormat:@"\"%@\"", url];
+    // 【v4.3.1 闪退修复】不用 NSJSONSerialization 序列化 NSString 顶层对象
+    // （iOS 上必须带 NSJSONWritingFragmentsAllowed，否则抛异常闪退，error:nil 挡不住）。
+    // 改为手动转义反斜杠与单引号，零依赖、绝不抛异常。
+    NSString *escaped = [url stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
     NSString *js = [NSString stringWithFormat:
         @"(()=>{try{if(window.AlipayJSBridge&&window.AlipayJSBridge.call){"
-        "window.AlipayJSBridge.call('pushWindow',{url:%@,animated:true});"
-        "}}catch(e){console.log('FriendJump err',e);}})();", urlJsLiteral];
+        "window.AlipayJSBridge.call('pushWindow',{url:'%@',animated:true});"
+        "}}catch(e){console.log('FriendJump err',e);}})();", escaped];
 
     id webview = fjWebViewForBridge(sFJCurrentBridge);
     if (!webview) {
