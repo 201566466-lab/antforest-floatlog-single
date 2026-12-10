@@ -33,6 +33,7 @@ static const void *FJPanelTagKey = &FJPanelTagKey;
 static NSMutableArray<NSString *> *sFJLogs = nil;
 static NSMutableSet<NSString *> *sFJSeen = nil;
 static NSInteger const FJMaxLogs = 400;
+static NSInteger sFJLogWriteEpoch = 0;  // 【v4.3.2】清空日志时自增，阻断在途异步写回
 
 #pragma mark - 加好友跳转状态（扫分享码 → 记住对方 → 加好友成功后跳对方森林）
 static NSString *sFJPendingUserId = nil;   // 本次扫码对象 userId（严格锁定，禁止被收能量回包覆盖）
@@ -78,13 +79,19 @@ static void fjRecord(NSString *line) {
     fjEnsureLogs();
     NSString *text = line;
     if (text.length > 1000) text = [[text substringToIndex:1000] stringByAppendingString:@"…(截断)"];
+    NSInteger epoch;
     @synchronized (sFJLogs) {
         if ([sFJSeen containsObject:text]) return;
         [sFJSeen addObject:text];
         [sFJLogs addObject:[NSString stringWithFormat:@"[%@] %@", fjNow(), text]];
         while (sFJLogs.count > FJMaxLogs) [sFJLogs removeObjectAtIndex:0];
+        epoch = sFJLogWriteEpoch;
     }
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        // 【v4.3.2】若期间用户点了清空日志，版本已变，放弃这次写回
+        @synchronized (sFJLogs) {
+            if (epoch != sFJLogWriteEpoch) return;
+        }
         @try {
             NSString *path = fjLogPath();
             NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
@@ -103,6 +110,24 @@ static NSArray<NSString *> *fjAllLogs(void) {
     fjEnsureLogs();
     @synchronized (sFJLogs) {
         return sFJLogs.count ? [sFJLogs copy] : @[];
+    }
+}
+
+// 【v4.3.2】清空日志：清内存数组 + 去重集合 + 磁盘文件，且阻断在途的异步写回
+static void fjClearLogs(void) {
+    fjEnsureLogs();
+    @synchronized (sFJLogs) {
+        [sFJLogs removeAllObjects];
+        [sFJSeen removeAllObjects];
+    }
+    // 版本号自增：让已排队的 dispatch_async 写回发现版本变化后放弃写入
+    sFJLogWriteEpoch++;
+    @try {
+        [[NSFileManager defaultManager] removeItemAtPath:fjLogPath() error:nil];
+    } @catch (NSException *e) {}
+    // 同时清掉跳转去重，方便重新测试同一好友
+    @synchronized (sFJJumpedKeys) {
+        [sFJJumpedKeys removeAllObjects];
     }
 }
 
@@ -387,6 +412,22 @@ static void fjShowPanel(void) {
     tv.editable = NO;
     tv.selectable = YES;
     [card addSubview:tv];
+
+    // 【v4.3.2】清空日志小按钮（标题栏，✕ 左侧），不占底部两个主按钮空间
+    UIButton *clearBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    clearBtn.frame = CGRectMake(w - 118, 12, 60, 34);
+    [clearBtn setTitle:@"清空日志" forState:UIControlStateNormal];
+    clearBtn.titleLabel.font = [UIFont systemFontOfSize:12];
+    [clearBtn setTitleColor:[UIColor colorWithRed:1.0 green:0.55 blue:0.55 alpha:1.0] forState:UIControlStateNormal];
+    [clearBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        fjClearLogs();
+        tv.text = @"（日志已清空。请重新扫一次好友分享码。）";
+        [clearBtn setTitle:@"✓ 已清空" forState:UIControlStateNormal];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [clearBtn setTitle:@"清空日志" forState:UIControlStateNormal];
+        });
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:clearBtn];
 
     // 手动兜底：加完好友若自动跳转没触发，点这里直接进入对方森林
     UIButton *jumpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
