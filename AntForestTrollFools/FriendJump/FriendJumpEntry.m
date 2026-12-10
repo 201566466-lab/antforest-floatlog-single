@@ -35,12 +35,14 @@ static NSMutableSet<NSString *> *sFJSeen = nil;
 static NSInteger const FJMaxLogs = 400;
 
 #pragma mark - 加好友跳转状态（扫分享码 → 记住对方 → 加好友成功后跳对方森林）
-static NSString *sFJPendingUserId = nil;   // 扫码分享码页识别出的对方 userId
+static NSString *sFJPendingUserId = nil;   // 本次扫码对象 userId（严格锁定，禁止被收能量回包覆盖）
 static NSString *sFJPendingShareId = nil;  // 对应的 shareId（用于拼 friendHome URL）
+static NSString *sFJPendingHomeURL = nil;  // 【v4.3】支付宝自己拼好的完整 friendHome URL（原样 push，避免 shareId 编码错）
 static NSTimeInterval sFJPendingAt = 0;    // 记录时间（超过窗口失效）
 static NSMutableSet<NSString *> *sFJJumpedKeys = nil; // 已跳转去重（userId+shareId）
 static BOOL sFJFriendFound = NO;           // 是否在回包里确认「已是好友(isMyFriend=1)」
 static id sFJCurrentBridge = nil;          // 最近活跃的 bridge（用于精准定位当前 webview 注入）
+static BOOL sFJTargetLocked = NO;          // 目标是否已锁定。锁定后任何回包/URL 都不得覆盖，直到新扫码会话
 
 static NSString *fjNow(void) {
     NSDateFormatter *f = [[NSDateFormatter alloc] init];
@@ -181,19 +183,30 @@ static BOOL fjIsProtectedPage(NSString *urlStr) {
     return NO;
 }
 
-// 从回包 JSON 里找 userEnergy.userId（分享码落地页 → 对方 userId）
-static NSString *fjFriendIdFromResponse(NSString *resp) {
-    if (!resp.length) return nil;
-    @try {
-        static NSRegularExpression *re = nil;
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            re = [NSRegularExpression regularExpressionWithPattern:@"\"userEnergy\"[^}]*?\"userId\"\\s*:\\s*\"([0-9]+)\"" options:0 error:nil];
-        });
-        NSTextCheckingResult *m = [re firstMatchInString:resp options:0 range:NSMakeRange(0, resp.length)];
-        if (m && m.numberOfRanges > 1) return [resp substringWithRange:[m rangeAtIndex:1]];
-    } @catch (NSException *e) {}
-    return nil;
+// 【v4.3 核心修复】从「当前页面 URL」锁定本次扫码对象 userId。
+// 唯一可信来源：当前打开的 friendHome.html 且带 source=fxyoushangjiao（支付宝分享码场景）。
+// 绝不抓 userEnergy.userId / bubbles[].userId / takeLook.friendId —— 那些是全能版收能量遍历的好友，
+// v4.2 就是误抓这些导致 sFJPendingUserId 被覆盖 14 次、跳错人的。
+// 用户浏览合集里的不同好友时，允许随当前页面更新目标（这也符合"看到谁就加谁"）。
+static void fjUpdateTargetFromPageURL(NSString *urlStr) {
+    if (!urlStr.length) return;
+    if (![urlStr containsString:@"friendHome.html"]) return;
+    if (![urlStr containsString:@"fxyoushangjiao"]) return; // 必须分享码场景，排除普通好友森林/收能量
+    NSString *uid = fjQueryValue(urlStr, @"userId");
+    if (!uid.length) return;
+    if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
+    if (![uid isEqualToString:sFJPendingUserId]) {
+        sFJPendingUserId = uid;
+        sFJFriendFound = NO;
+        @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeAllObjects]; } // 换人后允许重新跳
+        fjRecord([NSString stringWithFormat:@"[目标] 🎯 锁定对方 userId=%@", uid]);
+    }
+    NSString *sid = fjQueryValue(urlStr, @"shareId");
+    if (sid.length) sFJPendingShareId = sid;
+    // 【v4.3】保存支付宝拼好的完整 URL（含正确编码的 shareId/userId），跳转时原样 push
+    sFJPendingHomeURL = urlStr;
+    sFJPendingAt = [[NSDate date] timeIntervalSince1970];
+    sFJTargetLocked = YES;
 }
 
 // 从回包里确认「某 userId 已是好友」isMyFriend=1（contactsDicArray）
@@ -278,11 +291,17 @@ static void fjJumpToFriendHome(void) {
         return;
     }
 
-    NSString *url = [NSString stringWithFormat:@"https://render.alipay.com/p/yuyan/180020010001247580/friendHome.html?caprMode=sync&source=fxyoushangjiao&shareId=%@&userId=%@", shareId ?: @"", friendId];
+    // 【v4.3】优先用支付宝自己拼好的完整 URL（shareId 编码正确）；没有才手工兜底拼
+    NSString *url = sFJPendingHomeURL.length ? sFJPendingHomeURL :
+        [NSString stringWithFormat:@"https://render.alipay.com/p/yuyan/180020010001247580/friendHome.html?caprMode=sync&source=fxyoushangjiao&shareId=%@&userId=%@", shareId ?: @"", friendId];
+    // 用 JSON 序列化 URL，避免 URL 中的引号/反斜杠破坏 JS 字符串字面量
+    NSData *urlJson = [NSJSONSerialization dataWithJSONObject:url options:0 error:nil];
+    NSString *urlJsLiteral = urlJson ? [[NSString alloc] initWithData:urlJson encoding:NSUTF8StringEncoding] :
+        [NSString stringWithFormat:@"\"%@\"", url];
     NSString *js = [NSString stringWithFormat:
         @"(()=>{try{if(window.AlipayJSBridge&&window.AlipayJSBridge.call){"
-        "window.AlipayJSBridge.call('pushWindow',{url:'%@',animated:true});"
-        "}}catch(e){console.log('FriendJump err',e);}})();", url];
+        "window.AlipayJSBridge.call('pushWindow',{url:%@,animated:true});"
+        "}}catch(e){console.log('FriendJump err',e);}})();", urlJsLiteral];
 
     id webview = fjWebViewForBridge(sFJCurrentBridge);
     if (!webview) {
@@ -320,7 +339,15 @@ static void fjShowPanel(void) {
     if ([win viewWithTag:942206]) return; // 已显示
 
     NSArray *logs = fjAllLogs();
-    NSString *body = logs.count ? [logs componentsJoinedByString:@"\n\n"] : @"（暂无记录。请扫好友的蚂蚁森林分享码并完成加好友，停留 2~3 秒后再点此按钮。）";
+    // 【v4.3】面板顶部显示当前锁定目标，方便用户跳之前核对是不是刚加的那个人
+    NSString *targetLine;
+    if (sFJPendingUserId.length) {
+        targetLine = [NSString stringWithFormat:@"🎯 当前锁定对方：%@\n（若不是你刚加的好友，请重新扫一次对方的分享码）\n\n————————————\n\n", sFJPendingUserId];
+    } else {
+        targetLine = @"⚠️ 尚未锁定对方：请先扫好友的蚂蚁森林分享码\n\n————————————\n\n";
+    }
+    NSString *logBody = logs.count ? [logs componentsJoinedByString:@"\n\n"] : @"（暂无记录。请扫好友的蚂蚁森林分享码并完成加好友，停留 2~3 秒后再点此按钮。）";
+    NSString *body = [targetLine stringByAppendingString:logBody];
 
     UIView *mask = [[UIView alloc] initWithFrame:win.bounds];
     mask.tag = 942206;
@@ -473,17 +500,22 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
         if ([urlStr containsString:@"fxyoushangjiao"] && [urlStr containsString:@"home.html"]) {
             NSString *sid = fjQueryValue(urlStr, @"shareId");
             if (sid.length) {
+                // 【v4.3】新一次扫码：只有 shareId 真的变了才清空旧目标，避免把本次目标误清
+                if (![sid isEqualToString:sFJPendingShareId]) {
+                    sFJPendingUserId = nil;
+                    sFJPendingHomeURL = nil;
+                    sFJFriendFound = NO;
+                    sFJTargetLocked = NO;
+                    if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
+                    @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeAllObjects]; }
+                    fjRecord([NSString stringWithFormat:@"[扫码] 新会话 shareId=%@，等待锁定对方", sid]);
+                }
                 sFJPendingShareId = sid;
                 sFJPendingAt = [[NSDate date] timeIntervalSince1970];
-                sFJFriendFound = NO;
-                fjRecord([NSString stringWithFormat:@"[扫码] 捕获分享码 shareId=%@", sid]);
             }
         }
-        // 已经是对方的 friendHome 页 → 也记下对方 userId（兜底）
-        if ([urlStr containsString:@"friendHome.html"]) {
-            NSString *uid = fjQueryValue(urlStr, @"userId");
-            if (uid.length) { sFJPendingUserId = uid; sFJPendingAt = [[NSDate date] timeIntervalSince1970]; }
-        }
+        // 【v4.3】严格从当前页面 URL 锁定分享码对象（不碰收能量回包）
+        fjUpdateTargetFromPageURL(urlStr);
     } @catch (NSException *e) {}
     fjAddButton(self);
 }
@@ -498,22 +530,13 @@ static id fjTransformResponseData(id self, SEL _cmd, id value) {
     @try {
         NSString *resp = fjStringify(value);
         if (fjInteresting(resp)) fjRecord([NSString stringWithFormat:@"[回包] %@", resp]);
-        // 1) 分享码页回包 userEnergy.userId → 记下对方 userId
-        NSString *friendId = fjFriendIdFromResponse(resp);
-        if (friendId.length && sFJPendingShareId.length) {
-            // 排除自己：自己 id 在 loginUserBaseInfo/userBaseInfo，这里只取 userEnergy（分享码页是对方的）
-            if (![friendId isEqualToString:sFJPendingUserId]) {
-                sFJPendingUserId = friendId;
-                sFJPendingAt = [[NSDate date] timeIntervalSince1970];
-                fjRecord([NSString stringWithFormat:@"[扫码] 捕获对方 userId=%@", friendId]);
-            }
-        }
-        // 2) 检测「已是好友」确认：contactsDicArray 里 isMyFriend=1 且 userID=对方
-        if (sFJPendingUserId.length && fjIsFriendConfirmed(resp, sFJPendingUserId)) {
+        // 【v4.3】绝不从回包抓 userId —— 收能量遍历的 userEnergy/bubbles/takeLook 会疯狂覆盖目标。
+        // 目标只由当前页面 URL（viewDidAppear / BridgeURL）里的分享码 friendHome 决定。
+        // 好友确认：contactsDicArray 里 isMyFriend=1 且 userID=已锁定目标（针对本次对象）
+        if (sFJTargetLocked && sFJPendingUserId.length && fjIsFriendConfirmed(resp, sFJPendingUserId)) {
             if (!sFJFriendFound) {
                 sFJFriendFound = YES;
-                fjRecord([NSString stringWithFormat:@"[好友] 确认已是好友 userId=%@，准备跳转", sFJPendingUserId]);
-                // 延迟 0.8s 跳，等页面栈稳定
+                fjRecord([NSString stringWithFormat:@"[好友] 目标 %@ 已是好友，准备跳转", sFJPendingUserId]);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     fjJumpToFriendHome();
                 });
@@ -531,11 +554,9 @@ static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
         if (fjInteresting(msgStr)) fjRecord([NSString stringWithFormat:@"[JS→原生] %@", msgStr]);
         NSString *urlStr = fjStringify(url);
         if (fjInteresting(urlStr)) fjRecord([NSString stringWithFormat:@"[BridgeURL] %@", urlStr]);
-        // 兜底：JS 里出现 friendHome.html?userId=xxx 也记下对方
-        if ([msgStr containsString:@"friendHome.html"]) {
-            NSString *uid = fjQueryValue(msgStr, @"userId");
-            if (uid.length) { sFJPendingUserId = uid; sFJPendingAt = [[NSDate date] timeIntervalSince1970]; }
-        }
+        // 【v4.3】BridgeURL 是当前打开的页面 URL，可靠；走严格函数（带 fxyoushangjiao 约束）
+        fjUpdateTargetFromPageURL(urlStr);
+        // msgStr 里可能含多个 pushWindow（含收能量遍历），不从中抓 userId，避免污染目标
     } @catch (NSException *e) {}
     if (origFJFlush) origFJFlush(self, _cmd, msg, url);
 }
