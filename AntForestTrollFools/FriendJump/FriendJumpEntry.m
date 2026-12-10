@@ -34,6 +34,14 @@ static NSMutableArray<NSString *> *sFJLogs = nil;
 static NSMutableSet<NSString *> *sFJSeen = nil;
 static NSInteger const FJMaxLogs = 400;
 
+#pragma mark - 加好友跳转状态（扫分享码 → 记住对方 → 加好友成功后跳对方森林）
+static NSString *sFJPendingUserId = nil;   // 扫码分享码页识别出的对方 userId
+static NSString *sFJPendingShareId = nil;  // 对应的 shareId（用于拼 friendHome URL）
+static NSTimeInterval sFJPendingAt = 0;    // 记录时间（超过窗口失效）
+static NSMutableSet<NSString *> *sFJJumpedKeys = nil; // 已跳转去重（userId+shareId）
+static BOOL sFJFriendFound = NO;           // 是否在回包里确认「已是好友(isMyFriend=1)」
+static id sFJCurrentBridge = nil;          // 最近活跃的 bridge（用于精准定位当前 webview 注入）
+
 static NSString *fjNow(void) {
     NSDateFormatter *f = [[NSDateFormatter alloc] init];
     f.dateFormat = @"HH:mm:ss";
@@ -138,6 +146,155 @@ static NSURL *fjURLFromController(id controller) {
     return nil;
 }
 
+#pragma mark - 加好友后跳对方森林：解析 / 精准注入 / 跳转
+
+// 从 URL 里取 query 参数值
+static NSString *fjQueryValue(NSString *urlStr, NSString *key) {
+    if (!urlStr.length || !key.length) return nil;
+    NSRange q = [urlStr rangeOfString:@"?"];
+    if (q.location == NSNotFound) return nil;
+    NSString *query = [urlStr substringFromIndex:q.location + 1];
+    for (NSString *part in [query componentsSeparatedByString:@"&"]) {
+        NSArray *kv = [part componentsSeparatedByString:@"="];
+        if (kv.count >= 2 && [kv[0] isEqualToString:key]) {
+            NSString *v = [[kv subarrayWithRange:NSMakeRange(1, kv.count - 1)] componentsJoinedByString:@"="];
+            return [v stringByRemovingPercentEncoding] ?: v;
+        }
+    }
+    return nil;
+}
+
+// 当前页面是否已经是「对方的」friendHome 森林页
+static BOOL fjAlreadyOnFriendHome(NSString *urlStr, NSString *friendId) {
+    if (!urlStr || !friendId.length) return NO;
+    if (![urlStr containsString:@"friendHome.html"]) return NO;
+    NSString *uid = fjQueryValue(urlStr, @"userId");
+    return uid.length && [uid isEqualToString:friendId];
+}
+
+// 能量雨 / PK 挑战页特征 —— 这些页面绝不能被跳转干扰
+static BOOL fjIsProtectedPage(NSString *urlStr) {
+    if (!urlStr) return NO;
+    NSArray *bad = @[@"rain", @"energyRain", @"pk", @"challenge", @"能量雨", @"挑战"];
+    NSString *low = urlStr.lowercaseString;
+    for (NSString *b in bad) if ([low containsString:b.lowercaseString]) return YES;
+    return NO;
+}
+
+// 从回包 JSON 里找 userEnergy.userId（分享码落地页 → 对方 userId）
+static NSString *fjFriendIdFromResponse(NSString *resp) {
+    if (!resp.length) return nil;
+    @try {
+        static NSRegularExpression *re = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            re = [NSRegularExpression regularExpressionWithPattern:@"\"userEnergy\"[^}]*?\"userId\"\\s*:\\s*\"([0-9]+)\"" options:0 error:nil];
+        });
+        NSTextCheckingResult *m = [re firstMatchInString:resp options:0 range:NSMakeRange(0, resp.length)];
+        if (m && m.numberOfRanges > 1) return [resp substringWithRange:[m rangeAtIndex:1]];
+    } @catch (NSException *e) {}
+    return nil;
+}
+
+// 从回包里确认「某 userId 已是好友」isMyFriend=1（contactsDicArray）
+static BOOL fjIsFriendConfirmed(NSString *resp, NSString *userId) {
+    if (!resp.length || !userId.length) return NO;
+    // 找到含该 userID 的字典片段，检查其中 isMyFriend=1
+    NSRange u = [resp rangeOfString:userId];
+    if (u.location == NSNotFound) return NO;
+    NSUInteger from = u.location;
+    NSUInteger to = MIN(resp.length, u.location + 400);
+    NSString *seg = [resp substringWithRange:NSMakeRange(from, to - from)];
+    return [seg rangeOfString:@"\"isMyFriend\":\"1\""].location != NSNotFound;
+}
+
+// 递归找 webview（限定在某个 controller 内，不遍历全 App）
+static id fjFindWebViewInView(UIView *view, SEL evaluate) {
+    if (!view) return nil;
+    if ([view respondsToSelector:evaluate]) return view;
+    for (UIView *sub in view.subviews) {
+        id found = fjFindWebViewInView(sub, evaluate);
+        if (found) return found;
+    }
+    return nil;
+}
+
+// 从 bridge 精准定位它自己绑定的 webview（关键：避免遍历所有 webview 踢掉能量雨）
+static id fjWebViewForBridge(id bridge) {
+    if (!bridge) return nil;
+    SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+    id contentView = [bridge respondsToSelector:@selector(contentView)] ? ((id (*)(id, SEL))objc_msgSend)(bridge, @selector(contentView)) : nil;
+    id controller = nil;
+    for (NSString *name in @[@"rvkViewController", @"psdViewController"]) {
+        SEL sel = NSSelectorFromString(name);
+        if ([contentView respondsToSelector:sel]) {
+            controller = ((id (*)(id, SEL))objc_msgSend)(contentView, sel);
+            if (controller) break;
+        }
+    }
+    if (!controller) return nil;
+    if ([controller respondsToSelector:@selector(view)]) {
+        UIView *v = ((id (*)(id, SEL))objc_msgSend)(controller, @selector(view));
+        return fjFindWebViewInView(v, evaluate);
+    }
+    return nil;
+}
+
+// 执行跳转：只对当前 bridge 的 webview 注入 pushWindow
+static void fjJumpToFriendHome(void) {
+    NSString *friendId = sFJPendingUserId;
+    NSString *shareId = sFJPendingShareId;
+    if (!friendId.length) {
+        fjRecord(@"[跳转] 未识别到对方 userId，跳过");
+        return;
+    }
+    // 窗口有效性：分享码记录超过 5 分钟不跳（避免误触发旧数据）
+    if (sFJPendingAt > 0 && [[NSDate date] timeIntervalSince1970] - sFJPendingAt > 300) {
+        fjRecord(@"[跳转] 分享码记录已过期，跳过");
+        return;
+    }
+    // 去重
+    if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
+    NSString *key = [NSString stringWithFormat:@"%@|%@", friendId, shareId ?: @""];
+    @synchronized (sFJJumpedKeys) {
+        if ([sFJJumpedKeys containsObject:key]) return;
+    }
+
+    // 当前页面已是对方森林 → 不重复跳
+    id controller = nil;
+    id contentView = [sFJCurrentBridge respondsToSelector:@selector(contentView)] ? ((id (*)(id, SEL))objc_msgSend)(sFJCurrentBridge, @selector(contentView)) : nil;
+    for (NSString *name in @[@"rvkViewController", @"psdViewController"]) {
+        SEL sel = NSSelectorFromString(name);
+        if ([contentView respondsToSelector:sel]) { controller = ((id (*)(id, SEL))objc_msgSend)(contentView, sel); if (controller) break; }
+    }
+    NSString *curUrl = fjURLFromController(controller).absoluteString ?: @"";
+    if (fjAlreadyOnFriendHome(curUrl, friendId)) {
+        @synchronized (sFJJumpedKeys) { [sFJJumpedKeys addObject:key]; }
+        fjRecord([NSString stringWithFormat:@"[跳转] 当前已在对方森林(%@)，无需跳转", friendId]);
+        return;
+    }
+    if (fjIsProtectedPage(curUrl)) {
+        fjRecord([NSString stringWithFormat:@"[跳转] 当前是受保护页面(能量雨/PK)，放弃跳转：%@", curUrl]);
+        return;
+    }
+
+    NSString *url = [NSString stringWithFormat:@"https://render.alipay.com/p/yuyan/180020010001247580/friendHome.html?caprMode=sync&source=fxyoushangjiao&shareId=%@&userId=%@", shareId ?: @"", friendId];
+    NSString *js = [NSString stringWithFormat:
+        @"(()=>{try{if(window.AlipayJSBridge&&window.AlipayJSBridge.call){"
+        "window.AlipayJSBridge.call('pushWindow',{url:'%@',animated:true});"
+        "}}catch(e){console.log('FriendJump err',e);}})();", url];
+
+    id webview = fjWebViewForBridge(sFJCurrentBridge);
+    if (!webview) {
+        fjRecord(@"[跳转] 未定位到当前 webview，放弃（绝不遍历全 App）");
+        return;
+    }
+    SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, nil);
+    @synchronized (sFJJumpedKeys) { [sFJJumpedKeys addObject:key]; }
+    fjRecord([NSString stringWithFormat:@"[跳转] ✅ 已跳转对方森林 userId=%@ shareId=%@", friendId, shareId ?: @"(无)"]);
+}
+
 #pragma mark - 独立悬浮小按钮 + 日志面板
 
 static UIWindow *fjKeyWindow(void) {
@@ -193,7 +350,7 @@ static void fjShowPanel(void) {
     [closeBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) { fjClosePanel(); }] forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:closeBtn];
 
-    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(14, 52, w - 28, h - 118)];
+    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(14, 52, w - 28, h - 162)];
     tv.text = body;
     tv.textColor = [UIColor colorWithRed:0.82 green:0.88 blue:0.95 alpha:1.0];
     tv.font = [UIFont systemFontOfSize:12];
@@ -202,6 +359,24 @@ static void fjShowPanel(void) {
     tv.editable = NO;
     tv.selectable = YES;
     [card addSubview:tv];
+
+    // 手动兜底：加完好友若自动跳转没触发，点这里直接进入对方森林
+    UIButton *jumpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    jumpBtn.frame = CGRectMake(14, h - 104, w - 28, 42);
+    [jumpBtn setTitle:@"➡️ 进入对方森林" forState:UIControlStateNormal];
+    jumpBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    [jumpBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    jumpBtn.backgroundColor = [UIColor colorWithRed:0.85 green:0.45 blue:0.10 alpha:1.0];
+    jumpBtn.layer.cornerRadius = 10;
+    [jumpBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        // 清掉去重，允许手动再次触发
+        @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeAllObjects]; }
+        fjClosePanel();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            fjJumpToFriendHome();
+        });
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:jumpBtn];
 
     UIButton *copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     copyBtn.frame = CGRectMake(14, h - 56, w - 28, 42);
@@ -294,6 +469,21 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
         NSURL *url = fjURLFromController(self);
         NSString *urlStr = url.absoluteString;
         if (fjInteresting(urlStr)) fjRecord([NSString stringWithFormat:@"[页面] %@", urlStr]);
+        // 识别蚂蚁森林分享码落地页 home.html?source=fxyoushangjiao&shareId=xxx
+        if ([urlStr containsString:@"fxyoushangjiao"] && [urlStr containsString:@"home.html"]) {
+            NSString *sid = fjQueryValue(urlStr, @"shareId");
+            if (sid.length) {
+                sFJPendingShareId = sid;
+                sFJPendingAt = [[NSDate date] timeIntervalSince1970];
+                sFJFriendFound = NO;
+                fjRecord([NSString stringWithFormat:@"[扫码] 捕获分享码 shareId=%@", sid]);
+            }
+        }
+        // 已经是对方的 friendHome 页 → 也记下对方 userId（兜底）
+        if ([urlStr containsString:@"friendHome.html"]) {
+            NSString *uid = fjQueryValue(urlStr, @"userId");
+            if (uid.length) { sFJPendingUserId = uid; sFJPendingAt = [[NSDate date] timeIntervalSince1970]; }
+        }
     } @catch (NSException *e) {}
     fjAddButton(self);
 }
@@ -304,20 +494,48 @@ static void fjDTViewDidAppear(id self, SEL _cmd, BOOL animated) {
 }
 
 static id fjTransformResponseData(id self, SEL _cmd, id value) {
+    sFJCurrentBridge = self; // 记住当前 bridge，供精准注入使用
     @try {
         NSString *resp = fjStringify(value);
         if (fjInteresting(resp)) fjRecord([NSString stringWithFormat:@"[回包] %@", resp]);
+        // 1) 分享码页回包 userEnergy.userId → 记下对方 userId
+        NSString *friendId = fjFriendIdFromResponse(resp);
+        if (friendId.length && sFJPendingShareId.length) {
+            // 排除自己：自己 id 在 loginUserBaseInfo/userBaseInfo，这里只取 userEnergy（分享码页是对方的）
+            if (![friendId isEqualToString:sFJPendingUserId]) {
+                sFJPendingUserId = friendId;
+                sFJPendingAt = [[NSDate date] timeIntervalSince1970];
+                fjRecord([NSString stringWithFormat:@"[扫码] 捕获对方 userId=%@", friendId]);
+            }
+        }
+        // 2) 检测「已是好友」确认：contactsDicArray 里 isMyFriend=1 且 userID=对方
+        if (sFJPendingUserId.length && fjIsFriendConfirmed(resp, sFJPendingUserId)) {
+            if (!sFJFriendFound) {
+                sFJFriendFound = YES;
+                fjRecord([NSString stringWithFormat:@"[好友] 确认已是好友 userId=%@，准备跳转", sFJPendingUserId]);
+                // 延迟 0.8s 跳，等页面栈稳定
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    fjJumpToFriendHome();
+                });
+            }
+        }
     } @catch (NSException *e) {}
     if (origFJTransform) return origFJTransform(self, _cmd, value);
     return value;
 }
 
 static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
+    sFJCurrentBridge = self;
     @try {
         NSString *msgStr = fjStringify(msg);
         if (fjInteresting(msgStr)) fjRecord([NSString stringWithFormat:@"[JS→原生] %@", msgStr]);
         NSString *urlStr = fjStringify(url);
         if (fjInteresting(urlStr)) fjRecord([NSString stringWithFormat:@"[BridgeURL] %@", urlStr]);
+        // 兜底：JS 里出现 friendHome.html?userId=xxx 也记下对方
+        if ([msgStr containsString:@"friendHome.html"]) {
+            NSString *uid = fjQueryValue(msgStr, @"userId");
+            if (uid.length) { sFJPendingUserId = uid; sFJPendingAt = [[NSDate date] timeIntervalSince1970]; }
+        }
     } @catch (NSException *e) {}
     if (origFJFlush) origFJFlush(self, _cmd, msg, url);
 }
