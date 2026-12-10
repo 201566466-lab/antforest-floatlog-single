@@ -28,6 +28,16 @@ static NSString * const FJInstallMarker = @"antforestFriendJumpHooksInstalled";
 static const void *FJCollapsedKey = &FJCollapsedKey;
 static const void *FJPanelTagKey = &FJPanelTagKey;
 
+#pragma mark - 可设置项（v5.0）
+// 全部走独立 key，绝不复用全能版的 waterEnergyId/waterReminderEnabled，避免与全能版互相污染
+static NSString * const FJAutoJumpKey      = @"FJAutoJumpEnabled";       // 加好友后自动进入对方森林
+static NSString * const FJAutoWaterKey     = @"FJAutoWaterEnabled";      // 进入后自动浇水
+static NSString * const FJWaterEnergyIdKey = @"FJWaterEnergyId";         // 39=10g 40=18g 41=33g 42=66g
+static NSString * const FJWaterTimesKey    = @"FJWaterTimes";            // 每人浇水次数 1~3
+static NSString * const FJWaterRemindKey   = @"FJWaterReminderEnabled";  // 浇水提醒（提醒TA来收）
+static NSInteger const FJDefaultEnergyId = 42;  // 默认 66g
+static NSInteger const FJDefaultTimes    = 3;   // 默认 3 次
+
 #pragma mark - 独立探测日志（内存 + 沙盒文件，不依赖 AntForestManager）
 
 static NSMutableArray<NSString *> *sFJLogs = nil;
