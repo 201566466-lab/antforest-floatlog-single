@@ -453,7 +453,8 @@ static void fjShowPanel(void) {
     [setBox addSubview:setTitle];
 
     __block UIButton *jumpSw = [UIButton buttonWithType:UIButtonTypeCustom];
-    BOOL autoOn = [NSUserDefaults.standardUserDefaults objectForKey:FJAutoJumpKey] ? [NSUserDefaults.standardUserDefaults boolForKey:FJAutoJumpKey] : YES;
+    BOOL autoOn = fjAutoJumpEnabled();
+    jumpSw.tag = autoOn ? 1 : 0;   // 用 tag 记住当前状态，避免未写入过 key 时取反错位
     jumpSw.frame = CGRectMake(12, 36, w - 28 - 24, 34);
     jumpSw.titleLabel.font = [UIFont systemFontOfSize:13];
     jumpSw.backgroundColor = [UIColor colorWithRed:0.20 green:0.24 blue:0.32 alpha:1.0];
@@ -461,7 +462,8 @@ static void fjShowPanel(void) {
     [jumpSw setTitle:[NSString stringWithFormat:@"加好友成功后自动进入对方森林   %@", autoOn ? @"开" : @"关"] forState:UIControlStateNormal];
     [jumpSw setTitleColor:autoOn ? [UIColor colorWithRed:0.45 green:0.95 blue:0.55 alpha:1.0] : [UIColor lightGrayColor] forState:UIControlStateNormal];
     [jumpSw addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
-        BOOL on = ![NSUserDefaults.standardUserDefaults boolForKey:FJAutoJumpKey];
+        BOOL on = (jumpSw.tag == 0);
+        jumpSw.tag = on ? 1 : 0;
         [NSUserDefaults.standardUserDefaults setBool:on forKey:FJAutoJumpKey];
         [jumpSw setTitle:[NSString stringWithFormat:@"加好友成功后自动进入对方森林   %@", on ? @"开" : @"关"] forState:UIControlStateNormal];
         [jumpSw setTitleColor:on ? [UIColor colorWithRed:0.45 green:0.95 blue:0.55 alpha:1.0] : [UIColor lightGrayColor] forState:UIControlStateNormal];
