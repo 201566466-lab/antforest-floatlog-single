@@ -377,7 +377,8 @@ static void fjShowPanel(void) {
     mask.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
 
     CGFloat w = MIN(win.bounds.size.width - 32, 420);
-    CGFloat h = MIN(win.bounds.size.height - 100, 680);
+    // v6.2: 半屏高度（原接近全屏）。clamp 380~460，保证日志区不被挤没。
+    CGFloat h = MIN(MAX(win.bounds.size.height * 0.5, 380), 460);
     UIView *card = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) / 2, (win.bounds.size.height - h) / 2, w, h)];
     card.backgroundColor = [UIColor colorWithRed:0.09 green:0.11 blue:0.16 alpha:1.0];
     card.layer.cornerRadius = 16;
@@ -387,7 +388,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v6.1";
+    title.text = @"🎯 加好友·进森林 v6.2";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -663,7 +664,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友进森林插件 v6.1 已加载（扫码加好友→自动进对方森林，精简日志版）");
+        fjRecord(@"🚀 加好友进森林插件 v6.2 已加载（扫码加好友→自动进对方森林，半屏面板）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -715,6 +716,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v6.1 installed (auto-jump only, concise log, independent).");
+        NSLog(@"[FriendJump] v6.2 installed (auto-jump only, half-screen panel, independent).");
     }
 }
