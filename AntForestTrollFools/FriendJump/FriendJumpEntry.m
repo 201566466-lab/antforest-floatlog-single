@@ -156,19 +156,6 @@ static NSString *fjStringify(id obj) {
 }
 
 // 是否是需要重点探测的内容（扫码 / 加好友 / userId / 森林首页）
-static BOOL fjInteresting(NSString *text) {
-    if (!text.length) return NO;
-    NSString *low = text.lowercaseString;
-    NSArray *keys = @[@"operationtype", @"friend", @"addcontact", @"addfriend", @"contact",
-                      @"userid", @"apply", @"scan", @"qrcode", @"qr_code", @"home.html",
-                      @"247580", @"addus", @"relation", @"stranger", @"加好友",
-                      @"朋友", @"forest", @"芭芭", @"蚂蚁森林"];
-    for (NSString *k in keys) {
-        if ([low containsString:k]) return YES;
-    }
-    return NO;
-}
-
 static NSURL *fjURLFromController(id controller) {
     if (!controller) return nil;
     NSArray *sels = @[@"curUrl", @"url", @"currentUrl"];
@@ -400,7 +387,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v6.0";
+    title.text = @"🎯 加好友·进森林 v6.1";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -586,7 +573,6 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
     @try {
         NSURL *url = fjURLFromController(self);
         NSString *urlStr = url.absoluteString;
-        if (fjInteresting(urlStr)) fjRecord([NSString stringWithFormat:@"[页面] %@", urlStr]);
         // 识别蚂蚁森林分享码落地页 home.html?source=fxyoushangjiao&shareId=xxx
         if ([urlStr containsString:@"fxyoushangjiao"] && [urlStr containsString:@"home.html"]) {
             NSString *sid = fjQueryValue(urlStr, @"shareId");
@@ -613,10 +599,6 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
 
 static void fjDTViewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (origFJDTVDA) origFJDTVDA(self, _cmd, animated);
-    @try {
-        NSString *urlStr = fjURLFromController(self).absoluteString;
-        if (fjInteresting(urlStr)) fjRecord([NSString stringWithFormat:@"[页面] %@", urlStr]);
-    } @catch (NSException *e) {}
     fjAddButton(self);
 }
 
@@ -624,7 +606,6 @@ static id fjTransformResponseData(id self, SEL _cmd, id value) {
     sFJCurrentBridge = self; // 记住当前 bridge，供精准注入使用
     @try {
         NSString *resp = fjStringify(value);
-        if (fjInteresting(resp)) fjRecord([NSString stringWithFormat:@"[回包] %@", resp]);
         // 【v4.3】绝不从回包抓 userId —— 收能量遍历的 userEnergy/bubbles/takeLook 会疯狂覆盖目标。
         // 目标只由当前页面 URL（viewDidAppear / BridgeURL）里的分享码 friendHome 决定。
         // 好友确认：contactsDicArray 里 isMyFriend=1 且 userID=已锁定目标（针对本次对象）
@@ -649,10 +630,7 @@ static id fjTransformResponseData(id self, SEL _cmd, id value) {
 static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
     sFJCurrentBridge = self;
     @try {
-        NSString *msgStr = fjStringify(msg);
-        if (fjInteresting(msgStr)) fjRecord([NSString stringWithFormat:@"[JS→原生] %@", msgStr]);
         NSString *urlStr = fjStringify(url);
-        if (fjInteresting(urlStr)) fjRecord([NSString stringWithFormat:@"[BridgeURL] %@", urlStr]);
         // 【v4.3】BridgeURL 是当前打开的页面 URL，可靠；走严格函数（带 fxyoushangjiao 约束）
         fjUpdateTargetFromPageURL(urlStr);
         // msgStr 里可能含多个 pushWindow（含收能量遍历），不从中抓 userId，避免污染目标
@@ -685,7 +663,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友进森林插件 v6.0 已加载（扫分享码加好友后自动进对方森林，已去掉浇水，独立版）");
+        fjRecord(@"🚀 加好友进森林插件 v6.1 已加载（扫码加好友→自动进对方森林，精简日志版）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -737,6 +715,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v6.0 installed (auto-jump only, watering removed, independent).");
+        NSLog(@"[FriendJump] v6.1 installed (auto-jump only, concise log, independent).");
     }
 }
