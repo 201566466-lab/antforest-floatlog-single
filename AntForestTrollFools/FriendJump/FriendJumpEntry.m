@@ -45,6 +45,21 @@ static BOOL sFJFriendFound = NO;           // 是否在回包里确认「已是�
 static id sFJCurrentBridge = nil;          // 最近活跃的 bridge（用于精准定位当前 webview 注入）
 static BOOL sFJTargetLocked = NO;          // 目标是否已锁定。锁定后任何回包/URL 都不得覆盖，直到新扫码会话
 
+#pragma mark - 自动浇水状态（v5.0，全部独立，状态机与全能版隔离）
+static BOOL sFJWaterRunning = NO;
+static BOOL sFJWaterAwaitingHome = NO;
+static BOOL sFJWaterAwaitingLimit = NO;
+static BOOL sFJWaterAwaitingTransfer = NO;
+static NSUInteger sFJWaterToken = 0;       // 超时回调防串台
+static NSUInteger sFJWaterRetry = 0;
+static NSUInteger sFJWaterTransferRetry = 0;
+static NSString *sFJWaterBizNo = nil;      // 好友主页凭据
+static NSString *sFJWaterTarget = nil;     // 本次浇水对象（刚加的这位）
+static NSUInteger sFJWaterDone = 0;        // 本次已成功次数
+static NSUInteger sFJWaterWanted = 3;      // 本次目标次数
+static NSInteger sFJWaterEnergyId = 42;    // 39=10g 40=18g 41=33g 42=66g
+static BOOL sFJWaterRemind = YES;          // 是否提醒对方来收
+
 static NSString *fjNow(void) {
     NSDateFormatter *f = [[NSDateFormatter alloc] init];
     f.dateFormat = @"HH:mm:ss";
@@ -173,6 +188,125 @@ static NSURL *fjURLFromController(id controller) {
     return nil;
 }
 
+#pragma mark - 自动浇水（v5.0）：配置读取 / 回包解析 / RPC 发送
+
+// 读取配置项（带默认值，存 NSUserDefaults）
+static NSInteger fjWaterEnergyId(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSInteger v = [d objectForKey:FJWaterEnergyIdKey] ? [d integerForKey:FJWaterEnergyIdKey] : FJDefaultEnergyId;
+    return (v >= 39 && v <= 42) ? v : FJDefaultEnergyId;
+}
+static NSInteger fjWaterTimes(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSInteger v = [d objectForKey:FJWaterTimesKey] ? [d integerForKey:FJWaterTimesKey] : FJDefaultTimes;
+    return MAX(1, MIN(3, v));
+}
+static BOOL fjAutoWaterEnabled(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    return [d objectForKey:FJAutoWaterKey] ? [d boolForKey:FJAutoWaterKey] : YES;
+}
+static BOOL fjAutoJumpEnabled(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    return [d objectForKey:FJAutoJumpKey] ? [d boolForKey:FJAutoJumpKey] : YES;
+}
+static BOOL fjWaterRemindEnabled(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    return [d objectForKey:FJWaterRemindKey] ? [d boolForKey:FJWaterRemindKey] : YES;
+}
+static NSInteger fjGramsForEnergyId(NSInteger eid) {
+    switch (eid) {
+        case 40: return 18;
+        case 41: return 33;
+        case 42: return 66;
+        default: return 10;
+    }
+}
+
+// 安全的 JSON 序列化（顶层为容器，避免 NSString 顶层抛异常）
+static NSString *fjWaterJSON(id value) {
+    @try {
+        if (![NSJSONSerialization isValidJSONObject:value]) return nil;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
+        return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    } @catch (NSException *e) { return nil; }
+}
+
+// 递归查找字段（回包可能多层嵌套）
+static id fjFindValue(id value, NSString *key, NSUInteger depth) {
+    if (depth > 8 || !key) return nil;
+    if ([value isKindOfClass:NSDictionary.class]) {
+        id direct = ((NSDictionary *)value)[key];
+        if (direct) return direct;
+        for (id child in ((NSDictionary *)value).allValues) {
+            id found = fjFindValue(child, key, depth + 1);
+            if (found) return found;
+        }
+    } else if ([value isKindOfClass:NSArray.class]) {
+        for (id child in (NSArray *)value) {
+            id found = fjFindValue(child, key, depth + 1);
+            if (found) return found;
+        }
+    }
+    return nil;
+}
+static BOOL fjWaterRespSucceeded(id value) {
+    id success = fjFindValue(value, @"success", 0);
+    if ([success respondsToSelector:@selector(boolValue)] && [success boolValue]) return YES;
+    id result = fjFindValue(value, @"resultCode", 0);
+    if ([result isKindOfClass:NSString.class] && [result caseInsensitiveCompare:@"SUCCESS"] == NSOrderedSame) return YES;
+    result = fjFindValue(value, @"result", 0);
+    return [result respondsToSelector:@selector(integerValue)] && [result integerValue] == 1;
+}
+static NSString *fjWaterRespCode(id value) {
+    id code = fjFindValue(value, @"resultCode", 0);
+    return [code isKindOfClass:NSString.class] ? [(NSString *)code uppercaseString] : @"";
+}
+
+// 浇水每日次数（独立 key，避免与全能版 waterDailyCounts 冲突）
+static NSString *fjWaterTodayKey(void) {
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    f.dateFormat = @"yyyy-MM-dd";
+    return [f stringFromDate:NSDate.date];
+}
+static NSMutableDictionary<NSString *, NSNumber *> *fjWaterDailyCounts(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSString *today = fjWaterTodayKey();
+    if (![[d stringForKey:@"fjWaterDailyDate"] isEqualToString:today]) {
+        [d setObject:today forKey:@"fjWaterDailyDate"];
+        [d setObject:@{} forKey:@"fjWaterDailyCounts"];
+    }
+    NSDictionary *saved = [d dictionaryForKey:@"fjWaterDailyCounts"] ?: @{};
+    return saved.mutableCopy;
+}
+static void fjSaveWaterDailyCounts(NSDictionary *counts) {
+    [NSUserDefaults.standardUserDefaults setObject:counts forKey:@"fjWaterDailyCounts"];
+}
+
+// 发送浇水 RPC（复用全能版已验证的 handlerName:rpc 通道）
+static void fjWaterSendRPC(NSString *operation, NSDictionary *body) {
+    id bridge = sFJCurrentBridge;
+    if (!bridge || ![bridge respondsToSelector:@selector(_doFlushMessageQueue:url:)]) {
+        fjRecord(@"[浇水] H5 Bridge 未连接，放弃发送");
+        return;
+    }
+    NSString *ts = [NSString stringWithFormat:@"%ld", (long)(NSDate.date.timeIntervalSince1970 * 1000)];
+    NSString *callback = [NSString stringWithFormat:@"fjwater_%@.%u", ts, arc4random_uniform(1000000)];
+    NSDictionary *data = @{
+        @"handlerName": @"rpc",
+        @"data": @{
+            @"operationType": operation,
+            @"headers": @{ @"source": @"chInfo_ch_appcenter__chsub_9patch", @"ags-source": @"chInfo_ch_appcenter__chsub_9patch" },
+            @"requestData": @[body],
+            @"getResponse": @YES
+        },
+        @"callbackId": callback
+    };
+    NSString *queue = fjWaterJSON(@[data]);
+    if (!queue.length) { fjRecord(@"[浇水] 请求编码失败"); return; }
+    NSString *url = @"https://render.alipay.com/p/yuyan/180020010001247580/home.html?caprMode=sync&__webview_options__=bc%3D3194732";
+    ((void (*)(id, SEL, id, id))objc_msgSend)(bridge, @selector(_doFlushMessageQueue:url:), queue, url);
+}
+
 #pragma mark - 加好友后跳对方森林：解析 / 精准注入 / 跳转
 
 // 从 URL 里取 query 参数值
@@ -279,6 +413,8 @@ static id fjWebViewForBridge(id bridge) {
 }
 
 // 执行跳转：只对当前 bridge 的 webview 注入 pushWindow
+static void fjScheduleAutoWater(NSString *uid); // 前向声明：跳转成功后触发自动浇水
+
 static void fjJumpToFriendHome(void) {
     NSString *friendId = sFJPendingUserId;
     NSString *shareId = sFJPendingShareId;
@@ -286,8 +422,8 @@ static void fjJumpToFriendHome(void) {
         fjRecord(@"[跳转] 未识别到对方 userId，跳过");
         return;
     }
-    // 窗口有效性：分享码记录超过 5 分钟不跳（避免误触发旧数据）
-    if (sFJPendingAt > 0 && [[NSDate date] timeIntervalSince1970] - sFJPendingAt > 300) {
+    // 窗口有效性：分享码记录超过 15 分钟不跳（避免误触发旧数据；加好友操作可能较慢，放宽到 15 分钟）
+    if (sFJPendingAt > 0 && [[NSDate date] timeIntervalSince1970] - sFJPendingAt > 900) {
         fjRecord(@"[跳转] 分享码记录已过期，跳过");
         return;
     }
@@ -309,6 +445,7 @@ static void fjJumpToFriendHome(void) {
     if (fjAlreadyOnFriendHome(curUrl, friendId)) {
         @synchronized (sFJJumpedKeys) { [sFJJumpedKeys addObject:key]; }
         fjRecord([NSString stringWithFormat:@"[跳转] 当前已在对方森林(%@)，无需跳转", friendId]);
+        fjScheduleAutoWater(friendId);
         return;
     }
     if (fjIsProtectedPage(curUrl)) {
@@ -338,6 +475,219 @@ static void fjJumpToFriendHome(void) {
     ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, nil);
     @synchronized (sFJJumpedKeys) { [sFJJumpedKeys addObject:key]; }
     fjRecord([NSString stringWithFormat:@"[跳转] ✅ 已跳转对方森林 userId=%@ shareId=%@", friendId, shareId ?: @"(无)"]);
+    // 【v5.0】跳进对方森林后自动浇水（延迟 2.5s 等页面/bridge 就绪）
+    fjScheduleAutoWater(friendId);
+}
+
+#pragma mark - 自动浇水状态机（queryFriendHome → queryMiscInfo → transferEnergy ×N → waterReminder）
+
+static void fjWaterStartForTarget(NSString *uid);
+
+// 跳转完成后，延迟启动自动浇水（等对方森林页面加载、bridge 就绪）
+static void fjScheduleAutoWater(NSString *uid) {
+    if (!fjAutoWaterEnabled()) return;
+    if (!uid.length) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        fjWaterStartForTarget(uid);
+    });
+}
+
+static void fjWaterFinish(NSString *status) {
+    if (status.length) fjRecord([NSString stringWithFormat:@"[浇水] 结束：%@", status]);
+    sFJWaterRunning = NO;
+    sFJWaterAwaitingHome = sFJWaterAwaitingLimit = sFJWaterAwaitingTransfer = NO;
+    sFJWaterToken++;
+    sFJWaterBizNo = nil;
+}
+
+static void fjWaterRequestHome(void);
+static void fjWaterRequestLimit(void);
+static void fjWaterTransferOnce(void);
+
+static void fjWaterStartForTarget(NSString *uid) {
+    if (!uid.length) return;
+    if (!fjAutoWaterEnabled()) { fjRecord(@"[浇水] 自动浇水开关关闭，跳过"); return; }
+    if (sFJWaterRunning) { fjRecord(@"[浇水] 已有浇水任务进行中，跳过"); return; }
+    if (!sFJCurrentBridge) { fjRecord(@"[浇水] 当前无可用 Bridge，跳过"); return; }
+    NSInteger doneToday = fjWaterDailyCounts()[uid].integerValue;
+    NSInteger want = fjWaterTimes();
+    NSInteger remain = want - doneToday;
+    if (remain <= 0) {
+        fjRecord([NSString stringWithFormat:@"[浇水] %@ 今日已浇满 %ld 次，跳过", uid, (long)want]);
+        return;
+    }
+    sFJWaterTarget = uid.copy;
+    sFJWaterWanted = (NSUInteger)remain;
+    sFJWaterDone = 0;
+    sFJWaterRetry = 0;
+    sFJWaterTransferRetry = 0;
+    sFJWaterEnergyId = fjWaterEnergyId();
+    sFJWaterRemind = fjWaterRemindEnabled();
+    sFJWaterRunning = YES;
+    fjRecord([NSString stringWithFormat:@"[浇水] 🚰 开始：对方=%@，%ld g × %ld 次（提醒=%@）",
+              uid, (long)fjGramsForEnergyId(sFJWaterEnergyId), (long)remain, sFJWaterRemind ? @"开" : @"关"]);
+    fjWaterRequestHome();
+}
+
+// 1) queryFriendHomePage → 拿 bizNo
+static void fjWaterRequestHome(void) {
+    NSUInteger token = ++sFJWaterToken;
+    sFJWaterAwaitingHome = YES;
+    sFJWaterAwaitingLimit = sFJWaterAwaitingTransfer = NO;
+    NSDictionary *body = @{
+        @"userId": sFJWaterTarget ?: @"",
+        @"version": @"20241025",
+        @"source": @"chInfo_ch_appcenter__chsub_9patch",
+        @"fromAct": @"TAKE_LOOK",
+        @"configVersionMap": @{ @"wateringBubbleConfig": @"0" },
+        @"skipWhackMole": @NO,
+        @"activityParam": @{},
+        @"currentEnergy": @99999999,
+        @"currentVitalityAmount": @8888888
+    };
+    fjWaterSendRPC(@"alipay.antforest.forest.h5.queryFriendHomePage", body);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!sFJWaterRunning || token != sFJWaterToken || !sFJWaterAwaitingHome) return;
+        if (sFJWaterRetry++ == 0) { fjWaterRequestHome(); return; }
+        fjWaterFinish(@"好友主页回包超时，已跳过");
+    });
+}
+
+// 2) queryMiscInfo waterLimit → 校验限额
+static void fjWaterRequestLimit(void) {
+    NSUInteger token = ++sFJWaterToken;
+    sFJWaterAwaitingHome = NO;
+    sFJWaterAwaitingLimit = YES;
+    sFJWaterRetry = 0;
+    NSDictionary *body = @{
+        @"queryBizType": @"waterLimit",
+        @"source": @"SELF_HOME",
+        @"targetUserId": sFJWaterTarget ?: @"",
+        @"version": @"20230501"
+    };
+    fjWaterSendRPC(@"alipay.antforest.forest.h5.queryMiscInfo", body);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!sFJWaterRunning || token != sFJWaterToken || !sFJWaterAwaitingLimit) return;
+        if (sFJWaterRetry++ == 0) { fjWaterRequestLimit(); return; }
+        fjWaterFinish(@"浇水限额回包超时，已跳过");
+    });
+}
+
+// 3) transferEnergy → 真正浇水（提醒开关写进 extInfo）
+static void fjWaterTransferOnce(void) {
+    NSUInteger token = ++sFJWaterToken;
+    sFJWaterAwaitingLimit = NO;
+    sFJWaterAwaitingTransfer = YES;
+    NSDictionary *extInfo;
+    if (sFJWaterRemind) {
+        extInfo = @{
+            @"sendChat": @"true", @"sendMsg": @"true", @"remind": @"true",
+            @"remindCollect": @"true", @"notice": @"true", @"remindFriend": @"true",
+            @"fillMsg": @"true", @"waterRemind": @"true",
+            @"remindText": @"提醒TA来收（7天不收会退回）"
+        };
+    } else {
+        extInfo = @{ @"sendChat": @"false", @"remind": @"false" };
+    }
+    NSString *extInfoStr = fjWaterJSON(extInfo) ?: @"{}";
+    NSDictionary *body = @{
+        @"bizNo": sFJWaterBizNo ?: @"",
+        @"energyId": @(sFJWaterEnergyId),
+        @"extInfo": extInfo,
+        @"extInfoStr": extInfoStr,
+        @"from": @"",
+        @"source": @"chInfo_ch_appcenter__chsub_9patch",
+        @"targetUser": sFJWaterTarget ?: @"",
+        @"transferType": @"WATERING",
+        @"version": @"20241025"
+    };
+    fjRecord([NSString stringWithFormat:@"[浇水] 请求第 %lu/%lu 次（提醒=%@）",
+              (unsigned long)(sFJWaterDone + 1), (unsigned long)sFJWaterWanted, sFJWaterRemind ? @"开" : @"关"]);
+    fjWaterSendRPC(@"alipay.antforest.forest.h5.transferEnergy", body);
+    fjWaterSendRPC(@"alipay.antmember.forest.h5.transferEnergy", body);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!sFJWaterRunning || token != sFJWaterToken || !sFJWaterAwaitingTransfer) return;
+        if (sFJWaterTransferRetry++ == 0) {
+            sFJWaterAwaitingTransfer = NO;
+            sFJWaterRetry = 0;
+            fjRecord(@"[浇水] 收取回包超时，重新获取凭据后重试");
+            fjWaterRequestHome();
+            return;
+        }
+        fjWaterFinish([NSString stringWithFormat:@"第 %lu 次浇水未确认，已跳过", (unsigned long)(sFJWaterDone + 1)]);
+    });
+}
+
+// 由 fjTransformResponseData 调用：把回包喂给状态机
+static void fjWaterHandleResponse(id args) {
+    if (!sFJWaterRunning || ![args isKindOfClass:NSDictionary.class]) return;
+    if (sFJWaterAwaitingHome) {
+        id bizNo = fjFindValue(args, @"bizNo", 0);
+        if (![bizNo isKindOfClass:NSString.class] || ![(NSString *)bizNo length]) return;
+        sFJWaterBizNo = [(NSString *)bizNo copy];
+        fjRecord(@"[浇水] 已获取好友主页凭据");
+        fjWaterRequestLimit();
+        return;
+    }
+    if (sFJWaterAwaitingLimit) {
+        if (!fjFindValue(args, @"waterLimit", 0)) return;
+        fjRecord(@"[浇水] 已通过浇水限额校验");
+        fjWaterTransferOnce();
+        return;
+    }
+    if (!sFJWaterAwaitingTransfer) return;
+    if (!fjWaterRespSucceeded(args)) {
+        NSString *code = fjWaterRespCode(args);
+        if ([code isEqualToString:@"WATERING_TIMES_LIMIT"]) {
+            NSMutableDictionary *counts = fjWaterDailyCounts();
+            counts[sFJWaterTarget] = @3;
+            fjSaveWaterDailyCounts(counts);
+            fjWaterFinish(@"服务端确认今日已浇满 3 次");
+            return;
+        }
+        if ([code isEqualToString:@"WATER_NOT_GET_LOCK"] || [code isEqualToString:@"PARAM_ILLEGAL"]) {
+            sFJWaterAwaitingTransfer = NO;
+            sFJWaterToken++;
+            if (sFJWaterTransferRetry++ == 0) {
+                NSTimeInterval delay = [code isEqualToString:@"WATER_NOT_GET_LOCK"] ? 2.0 : 1.5;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (sFJWaterRunning && !sFJWaterAwaitingHome && !sFJWaterAwaitingLimit && !sFJWaterAwaitingTransfer) {
+                        fjWaterRequestHome();
+                    }
+                });
+                return;
+            }
+            fjWaterFinish([NSString stringWithFormat:@"浇水被服务端拒绝（%@）", code]);
+            return;
+        }
+        return;
+    }
+    // 成功一次
+    sFJWaterAwaitingTransfer = NO;
+    sFJWaterRetry = 0;
+    sFJWaterTransferRetry = 0;
+    sFJWaterDone++;
+    NSMutableDictionary *counts = fjWaterDailyCounts();
+    counts[sFJWaterTarget] = @([counts[sFJWaterTarget] integerValue] + 1);
+    fjSaveWaterDailyCounts(counts);
+    fjRecord([NSString stringWithFormat:@"[浇水] ✅ 成功 %lu/%lu，%ld g",
+              (unsigned long)sFJWaterDone, (unsigned long)sFJWaterWanted, (long)fjGramsForEnergyId(sFJWaterEnergyId)]);
+    // 提醒对方来收（每成功一次发一次，与全能版一致）
+    if (sFJWaterRemind && sFJWaterTarget.length) {
+        fjWaterSendRPC(@"alipay.antmember.forest.h5.waterReminder", @{
+            @"targetUserId": sFJWaterTarget,
+            @"bizType": @"WATERING",
+            @"source": @"chInfo_ch_appcenter__chsub_9patch",
+            @"version": @"20230501"
+        });
+    }
+    if (sFJWaterDone >= sFJWaterWanted) {
+        fjWaterFinish(@"本次完成");
+    } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (sFJWaterRunning) fjWaterRequestHome();
+        });
+    }
 }
 
 #pragma mark - 独立悬浮小按钮 + 日志面板
@@ -380,7 +730,7 @@ static void fjShowPanel(void) {
     mask.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
 
     CGFloat w = MIN(win.bounds.size.width - 32, 420);
-    CGFloat h = MIN(win.bounds.size.height - 120, 560);
+    CGFloat h = MIN(win.bounds.size.height - 100, 680);
     UIView *card = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) / 2, (win.bounds.size.height - h) / 2, w, h)];
     card.backgroundColor = [UIColor colorWithRed:0.09 green:0.11 blue:0.16 alpha:1.0];
     card.layer.cornerRadius = 16;
@@ -390,7 +740,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友探测日志";
+    title.text = @"🎯 加好友·进森林·浇水 v5.0";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -403,7 +753,7 @@ static void fjShowPanel(void) {
     [closeBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) { fjClosePanel(); }] forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:closeBtn];
 
-    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(14, 52, w - 28, h - 162)];
+    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(14, 52, w - 28, h - 360)];
     tv.text = body;
     tv.textColor = [UIColor colorWithRed:0.82 green:0.88 blue:0.95 alpha:1.0];
     tv.font = [UIFont systemFontOfSize:12];
@@ -428,6 +778,112 @@ static void fjShowPanel(void) {
         });
     }] forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:clearBtn];
+
+    // ===== 【v5.0】设置区：自动进入 / 自动浇水 / 提醒 / 克数 / 次数 =====
+    CGFloat sy = h - 302;
+    UIView *setBox = [[UIView alloc] initWithFrame:CGRectMake(14, sy, w - 28, 186)];
+    setBox.backgroundColor = [UIColor colorWithRed:0.13 green:0.16 blue:0.23 alpha:1.0];
+    setBox.layer.cornerRadius = 10;
+    [card addSubview:setBox];
+
+    UILabel *setTitle = [[UILabel alloc] initWithFrame:CGRectMake(12, 6, 130, 24)];
+    setTitle.text = @"⚙️ 自动执行设置";
+    setTitle.textColor = [UIColor colorWithRed:0.65 green:0.82 blue:1.0 alpha:1.0];
+    setTitle.font = [UIFont boldSystemFontOfSize:13];
+    [setBox addSubview:setTitle];
+
+    // 开关工厂：点击即写 NSUserDefaults，标签实时反映状态
+    UIButton * (^fjSwitch)(NSString *, NSString *, NSString *, BOOL) = ^UIButton *(NSString *text, NSString *key, NSString *onText, BOOL defOn) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        BOOL on = [NSUserDefaults.standardUserDefaults objectForKey:key] ? [NSUserDefaults.standardUserDefaults boolForKey:key] : defOn;
+        b.tag = on ? 1 : 0;
+        NSString *label = [NSString stringWithFormat:@"%@  %@", text, on ? onText : @"关"];
+        [b setTitle:label forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:12];
+        [b setTitleColor:on ? [UIColor colorWithRed:0.45 green:0.95 blue:0.55 alpha:1.0] : [UIColor lightGrayColor] forState:UIControlStateNormal];
+        b.backgroundColor = [UIColor colorWithRed:0.20 green:0.24 blue:0.32 alpha:1.0];
+        b.layer.cornerRadius = 8;
+        return b;
+    };
+    // 用 __block 持有按钮引用，供 action 回调内改标题
+    CGFloat swW = (w - 28 - 36) / 3.0;
+    __block UIButton *jumpSw = fjSwitch(@"自动进入", FJAutoJumpKey, @"开", YES);
+    jumpSw.frame = CGRectMake(12, 34, swW, 34);
+    [jumpSw addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        BOOL on = ![NSUserDefaults.standardUserDefaults boolForKey:FJAutoJumpKey];
+        [NSUserDefaults.standardUserDefaults setBool:on forKey:FJAutoJumpKey];
+        [jumpSw setTitle:[NSString stringWithFormat:@"自动进入  %@", on ? @"开" : @"关"] forState:UIControlStateNormal];
+        [jumpSw setTitleColor:on ? [UIColor colorWithRed:0.45 green:0.95 blue:0.55 alpha:1.0] : [UIColor lightGrayColor] forState:UIControlStateNormal];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [setBox addSubview:jumpSw];
+
+    __block UIButton *waterSw = fjSwitch(@"自动浇水", FJAutoWaterKey, @"开", YES);
+    waterSw.frame = CGRectMake(12 + swW + 6, 34, swW, 34);
+    [waterSw addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        BOOL on = ![NSUserDefaults.standardUserDefaults boolForKey:FJAutoWaterKey];
+        [NSUserDefaults.standardUserDefaults setBool:on forKey:FJAutoWaterKey];
+        [waterSw setTitle:[NSString stringWithFormat:@"自动浇水  %@", on ? @"开" : @"关"] forState:UIControlStateNormal];
+        [waterSw setTitleColor:on ? [UIColor colorWithRed:0.45 green:0.95 blue:0.55 alpha:1.0] : [UIColor lightGrayColor] forState:UIControlStateNormal];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [setBox addSubview:waterSw];
+
+    __block UIButton *remindSw = fjSwitch(@"提醒TA收", FJWaterRemindKey, @"开", YES);
+    remindSw.frame = CGRectMake(12 + (swW + 6) * 2, 34, swW, 34);
+    [remindSw addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        BOOL on = ![NSUserDefaults.standardUserDefaults boolForKey:FJWaterRemindKey];
+        [NSUserDefaults.standardUserDefaults setBool:on forKey:FJWaterRemindKey];
+        [remindSw setTitle:[NSString stringWithFormat:@"提醒TA收  %@", on ? @"开" : @"关"] forState:UIControlStateNormal];
+        [remindSw setTitleColor:on ? [UIColor colorWithRed:0.45 green:0.95 blue:0.55 alpha:1.0] : [UIColor lightGrayColor] forState:UIControlStateNormal];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [setBox addSubview:remindSw];
+
+    // 克数选择：10 / 18 / 33 / 66 g（默认 66）
+    UILabel *gLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 80, 60, 24)];
+    gLabel.text = @"每次浇水";
+    gLabel.textColor = [UIColor colorWithRed:0.78 green:0.84 blue:0.92 alpha:1.0];
+    gLabel.font = [UIFont systemFontOfSize:12];
+    [setBox addSubview:gLabel];
+    NSArray *gramItems = @[@"10g", @"18g", @"33g", @"66g"];
+    UISegmentedControl *gramSeg = [[UISegmentedControl alloc] initWithItems:gramItems];
+    gramSeg.frame = CGRectMake(76, 78, w - 28 - 88, 28);
+    gramSeg.selectedSegmentIndex = fjWaterEnergyId() - 39;
+    gramSeg.tintColor = [UIColor colorWithRed:0.20 green:0.60 blue:0.95 alpha:1.0];
+    [gramSeg addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        [NSUserDefaults.standardUserDefaults setInteger:(39 + gramSeg.selectedSegmentIndex) forKey:FJWaterEnergyIdKey];
+    }] forControlEvents:UIControlEventValueChanged];
+    [setBox addSubview:gramSeg];
+
+    // 次数选择：1 / 2 / 3 次（默认 3）
+    UILabel *tLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 118, 60, 24)];
+    tLabel.text = @"浇水次数";
+    tLabel.textColor = [UIColor colorWithRed:0.78 green:0.84 blue:0.92 alpha:1.0];
+    tLabel.font = [UIFont systemFontOfSize:12];
+    [setBox addSubview:tLabel];
+    NSArray *timesItems = @[@"1 次", @"2 次", @"3 次"];
+    UISegmentedControl *timesSeg = [[UISegmentedControl alloc] initWithItems:timesItems];
+    timesSeg.frame = CGRectMake(76, 116, w - 28 - 88, 28);
+    timesSeg.selectedSegmentIndex = fjWaterTimes() - 1;
+    timesSeg.tintColor = [UIColor colorWithRed:0.20 green:0.60 blue:0.95 alpha:1.0];
+    [timesSeg addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        [NSUserDefaults.standardUserDefaults setInteger:(1 + timesSeg.selectedSegmentIndex) forKey:FJWaterTimesKey];
+    }] forControlEvents:UIControlEventValueChanged];
+    [setBox addSubview:timesSeg];
+
+    // 立即浇水（对当前锁定的好友手动跑一次，方便验证）
+    UIButton *waterNowBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    waterNowBtn.frame = CGRectMake(12, 150, w - 28 - 24, 30);
+    [waterNowBtn setTitle:@"💧 给锁定好友立即浇水" forState:UIControlStateNormal];
+    waterNowBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [waterNowBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    waterNowBtn.backgroundColor = [UIColor colorWithRed:0.10 green:0.55 blue:0.65 alpha:1.0];
+    waterNowBtn.layer.cornerRadius = 8;
+    [waterNowBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        fjClosePanel();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            fjWaterStartForTarget(sFJPendingUserId);
+        });
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [setBox addSubview:waterNowBtn];
 
     // 手动兜底：加完好友若自动跳转没触发，点这里直接进入对方森林
     UIButton *jumpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -574,6 +1030,8 @@ static void fjDTViewDidAppear(id self, SEL _cmd, BOOL animated) {
 static id fjTransformResponseData(id self, SEL _cmd, id value) {
     sFJCurrentBridge = self; // 记住当前 bridge，供精准注入使用
     @try {
+        // 【v5.0】浇水回包优先喂给独立状态机（只在本插件 waterRunning 时生效）
+        if (sFJWaterRunning) fjWaterHandleResponse(value);
         NSString *resp = fjStringify(value);
         if (fjInteresting(resp)) fjRecord([NSString stringWithFormat:@"[回包] %@", resp]);
         // 【v4.3】绝不从回包抓 userId —— 收能量遍历的 userEnergy/bubbles/takeLook 会疯狂覆盖目标。
@@ -582,10 +1040,14 @@ static id fjTransformResponseData(id self, SEL _cmd, id value) {
         if (sFJTargetLocked && sFJPendingUserId.length && fjIsFriendConfirmed(resp, sFJPendingUserId)) {
             if (!sFJFriendFound) {
                 sFJFriendFound = YES;
-                fjRecord([NSString stringWithFormat:@"[好友] 目标 %@ 已是好友，准备跳转", sFJPendingUserId]);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    fjJumpToFriendHome();
-                });
+                if (fjAutoJumpEnabled()) {
+                    fjRecord([NSString stringWithFormat:@"[好友] 目标 %@ 已是好友，准备跳转", sFJPendingUserId]);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        fjJumpToFriendHome();
+                    });
+                } else {
+                    fjRecord([NSString stringWithFormat:@"[好友] 目标 %@ 已是好友（自动进入已关闭，跳过跳转）", sFJPendingUserId]);
+                }
             }
         }
     } @catch (NSException *e) {}
@@ -632,7 +1094,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友探测插件已加载（独立版，探测模式）");
+        fjRecord(@"🚀 加好友进森林插件 v5.0 已加载（自动进入+自动浇水+提醒，独立版）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -684,6 +1146,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] installed (independent, coexists with AntForestPort).");
+        NSLog(@"[FriendJump] v5.0 installed (auto-jump + auto-water + reminder, independent).");
     }
 }
