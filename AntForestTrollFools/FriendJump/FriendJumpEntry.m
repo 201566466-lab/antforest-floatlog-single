@@ -464,7 +464,11 @@ static void fjShowPanel(void) {
 }
 
 // 按钮拖动
-static void fjHandlePan(UIPanGestureRecognizer *gesture) {
+// 【v4.3.3 闪退修复】作为 ObjC 方法注册（类型编码 v@:@ = 返回void + self + _cmd + gesture），
+// 函数是 3 参数实现；之前只写 1 参数导致参数错位，gesture 实际收到 self(UIWindow)，
+// 访问 gesture.view → win.view 不存在的 selector → 长按/拖动闪退。
+static void fjHandlePan(id self, SEL _cmd, UIPanGestureRecognizer *gesture) {
+    (void)self; (void)_cmd;
     UIButton *button = (UIButton *)gesture.view;
     UIView *view = button.superview;
     if (!view) return;
