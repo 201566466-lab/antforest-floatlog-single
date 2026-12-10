@@ -675,9 +675,9 @@ static void fjWaterTransferOnce(void) {
     sFJWaterAwaitingLimit = NO;
     sFJWaterAwaitingTransfer = YES;
     NSDictionary *extInfo;
-    // 【v5.1】提醒只随第 1 次浇水下发：连浇 3 次若每次都带提醒，对方聊天里会连弹多条像刷屏。
-    // 语义上「提醒TA来收」一次就够（原生手动浇水也只勾一次）。
-    BOOL withRemind = (sFJWaterRemind && sFJWaterDone == 0);
+    // 【v5.3 回退】恢复全能版验证过的逻辑：每次浇水都带完整提醒参数。
+    // v5.1 曾改成"只第1次带"，结果对方收不到提醒，已回退到与全能版完全一致。
+    BOOL withRemind = sFJWaterRemind;
     if (withRemind) {
         extInfo = @{
             @"sendChat": @"true", @"sendMsg": @"true", @"remind": @"true",
@@ -700,9 +700,9 @@ static void fjWaterTransferOnce(void) {
         @"transferType": @"WATERING",
         @"version": @"20241025"
     };
-    fjRecord([NSString stringWithFormat:@"[浇水] 请求第 %lu/%lu 次（%@）",
+    fjRecord([NSString stringWithFormat:@"[浇水] 请求第 %lu/%lu 次（提醒=%@）",
               (unsigned long)(sFJWaterDone + 1), (unsigned long)sFJWaterWanted,
-              withRemind ? @"带提醒" : (sFJWaterRemind ? @"不重复提醒" : @"提醒关")]);
+              withRemind ? @"开" : @"关"]);
     fjWaterSendRPC(@"alipay.antforest.forest.h5.transferEnergy", body);
     fjWaterSendRPC(@"alipay.antmember.forest.h5.transferEnergy", body);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -721,9 +721,16 @@ static void fjWaterTransferOnce(void) {
 // 由 fjTransformResponseData 调用：把回包喂给状态机
 static void fjWaterHandleResponse(id args) {
     if (!sFJWaterRunning || ![args isKindOfClass:NSDictionary.class]) return;
-    // 【v5.1】提醒回包(fjremind_)直接丢弃，只让浇水回包驱动状态机
+    // 【v5.3】提醒回包：明确记录结果，但不喂给浇水状态机（避免串台）
     id cb = fjFindValue(args, @"callbackId", 0);
-    if ([cb isKindOfClass:NSString.class] && [(NSString *)cb hasPrefix:@"fjremind"]) return;
+    BOOL isRemindResp = ([cb isKindOfClass:NSString.class] && [(NSString *)cb hasPrefix:@"fjremind"])
+                     || fjFindValue(args, @"totalCountByDay", 0) != nil;
+    if (isRemindResp) {
+        fjRecord([NSString stringWithFormat:@"[浇水] 🔔 提醒接口回包：%@（totalCountByDay=%@）",
+                  fjWaterRespSucceeded(args) ? @"成功" : @"失败",
+                  fjFindValue(args, @"totalCountByDay", 0) ?: @"?"]);
+        return;
+    }
     if (sFJWaterAwaitingHome) {
         id bizNo = fjFindValue(args, @"bizNo", 0);
         if (![bizNo isKindOfClass:NSString.class] || ![(NSString *)bizNo length]) return;
@@ -775,8 +782,8 @@ static void fjWaterHandleResponse(id args) {
     fjSaveWaterDailyCounts(counts);
     fjRecord([NSString stringWithFormat:@"[浇水] ✅ 成功 %lu/%lu，%ld g",
               (unsigned long)sFJWaterDone, (unsigned long)sFJWaterWanted, (long)fjGramsForEnergyId(sFJWaterEnergyId)]);
-    // 提醒对方来收（只发一次，避免与 extInfo 里的提醒叠加成多条）
-    if (sFJWaterRemind && sFJWaterTarget.length && sFJWaterDone == 1) {
+    // 【v5.3 回退】提醒对方来收：与全能版完全一致，每成功一次都发一次提醒接口
+    if (sFJWaterRemind && sFJWaterTarget.length) {
         fjWaterSendRPC(@"alipay.antmember.forest.h5.waterReminder", @{
             @"targetUserId": sFJWaterTarget,
             @"bizType": @"WATERING",
@@ -846,7 +853,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林·浇水 v5.2";
+    title.text = @"🎯 加好友·进森林·浇水 v5.3";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1219,7 +1226,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友进森林插件 v5.2 已加载（新好友自动跳+已有好友资料页手动跳+自动浇水，独立版）");
+        fjRecord(@"🚀 加好友进森林插件 v5.3 已加载（提醒逻辑回退全能版：每次都带+每次都发，独立版）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1271,6 +1278,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v5.2 installed (auto-jump new friend + manual profile jump + auto-water, independent).");
+        NSLog(@"[FriendJump] v5.3 installed (reminder reverted to full-version behavior, independent).");
     }
 }
