@@ -14,6 +14,8 @@
 //        v6.0 起已移除自动浇水与资料页识别。
 //        v6.5 起彻底取消"自动跳转"：扫码只记住目标，绝不自己跳（避免好友还没加上就跳走），
 //             必须由用户点击按钮后才跳转。
+//        v7.0-probe：为"自动加好友"做一次性取证——抓点加好友时的 JS→原生调用(接口名+参数)，
+//             以及 friendHome 页面"加好友"按钮的 DOM 结构。不自动加，只记录，供下一版写精准逻辑。
 //
 
 #import <Foundation/Foundation.h>
@@ -51,9 +53,15 @@ static BOOL sFJFriendFound = NO;           // 是否在回包里确认「已是�
 static id sFJCurrentBridge = nil;          // 最近活跃的 bridge（用于精准定位当前 webview 注入）
 static BOOL sFJTargetLocked = NO;          // 目标是否已锁定。锁定后任何回包/URL 都不得覆盖，直到新扫码会话
 
+// 【v7.0-probe】加好友探测：一次性取证，避免重复注入 JS 刷屏
+static NSString *sFJProbeShareId = nil;    // 已探测过 DOM 的 shareId
+static NSMutableSet<NSString *> *sFJProbeOps = nil; // 已记录的 JS→原生 op（去重）
+static BOOL sFJProbeClickHookInstalled = NO; // DOM click 监听是否已注入
+
 // 【v6.5】定时自动跳转已整体移除：扫码只锁目标，跳不跳完全听用户的
 static void fjRefreshButtonLook(void);             // 【v6.4】锁定目标后按钮换"可跳"外观
 static void fjToast(NSString *text);               // 轻提示（定义在下方）
+static id fjWebViewForBridge(id bridge);           // 【v7.0-probe】探测 JS 注入需要（定义在下方）
 
 static NSString *fjNow(void) {
     NSDateFormatter *f = [[NSDateFormatter alloc] init];
@@ -153,6 +161,131 @@ static NSString *fjStringify(id obj) {
         }
         return [obj description];
     } @catch (NSException *e) { return @""; }
+}
+
+#pragma mark - 【v7.0-probe】加好友取证：抓 JS→原生调用 + 页面按钮 DOM + 点击事件
+// 目标：拿到"点加好友"时真正调用的接口名与参数（下一版可直接构造这个调用实现自动加），
+//      以及 friendHome 页面"加好友"按钮的 DOM 特征（作为模拟点击备选路径）。
+// 本版只记录、不自动加，绝不干扰用户手动操作。
+
+// 已知常规轮询/查询接口（噪音，不记录）
+static BOOL fjProbeIsNoise(NSString *op) {
+    NSArray *noise = @[@"queryTaskList", @"queryFriendHomePage", @"queryCommonSign", @"queryHomePage",
+                       @"queryEnergyRanking", @"queryMiscInfo", @"queryBizType", @"takeLook",
+                       @"transferEnergy", @"waterReminder", @"waterRemind", @"applyTask",
+                       @"collectEnergy", @"queryBubble", @"queryEnergy", @"getEnergy",
+                       @"queryFriendRank", @"syncData", @"getConfig", @"queryUser", @"queryBizType"];
+    for (NSString *n in noise) if ([op rangeOfString:n options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    return NO;
+}
+
+// 从 _doFlushMessageQueue 的 msg 里提取所有"非查询"JS→原生调用，去重记录（含完整参数）
+static void fjProbeOutgoingMsg(id msg) {
+    @try {
+        NSArray *arr = nil;
+        if ([msg isKindOfClass:NSArray.class]) {
+            arr = (NSArray *)msg;
+        } else if ([msg isKindOfClass:NSString.class]) {
+            NSData *d = [(NSString *)msg dataUsingEncoding:NSUTF8StringEncoding];
+            id o = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+            if ([o isKindOfClass:NSArray.class]) arr = (NSArray *)o;
+        }
+        if (!arr.count) {
+            // 兜底:字符串里直接找加好友关键词
+            NSString *s = fjStringify(msg);
+            if (([s rangeOfString:@"addFriend" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+                ([s rangeOfString:@"applyFriend" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+                ([s rangeOfString:@"addContact" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                fjRecord([NSString stringWithFormat:@"[加好友原始] %@", s]);
+            }
+            return;
+        }
+        if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
+        for (id item in arr) {
+            if (![item isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *d = (NSDictionary *)item;
+            NSDictionary *data = [d objectForKey:@"data"];
+            if (![data isKindOfClass:NSDictionary.class]) continue;
+            NSString *op = [data objectForKey:@"operationType"];
+            if (![op isKindOfClass:NSString.class] || !op.length) continue;
+            if (fjProbeIsNoise(op)) continue;
+            if ([sFJProbeOps containsObject:op]) continue;  // 同一接口只记一次，避免刷屏
+            [sFJProbeOps addObject:op];
+            NSString *handler = [d objectForKey:@"handlerName"] ?: @"?";
+            fjRecord([NSString stringWithFormat:@"[JS调用] handler=%@ op=%@ 参数=%@", handler, op, fjStringify(data)]);
+        }
+    } @catch (NSException *e) {}
+}
+
+// 注入 JS 到当前 webview
+static void fjProbeEvalJS(id bridge, NSString *js, NSString *tag) {
+    id webview = fjWebViewForBridge(bridge);
+    if (!webview) {
+        fjRecord([NSString stringWithFormat:@"[%@] 未定位到 webview，跳过", tag]);
+        return;
+    }
+    SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, ^(id result, NSError *error) {
+        @try {
+            if (error) { fjRecord([NSString stringWithFormat:@"[%@] JS错误: %@", tag, error.localizedDescription]); return; }
+            NSString *s = [result isKindOfClass:NSString.class] ? (NSString *)result : fjStringify(result);
+            if (!s.length || [s isEqualToString:@"null"] || [s isEqualToString:@"<null>"]) s = @"(空)";
+            fjRecord([NSString stringWithFormat:@"[%@] %@", tag, s]);
+        } @catch (NSException *e) {}
+    });
+}
+
+// 安装一次 click 捕获监听 + 抓当前页面"加好友"按钮 DOM
+static void fjProbeInstallClickHook(id bridge) {
+    NSString *js =
+    @"(function(){try{"
+    @"if(!window.__fjClickInstalled){window.__fjClickInstalled=true;window.__fjClicks=[];"
+    @"document.addEventListener('click',function(e){try{"
+    @"var t=e.target;var info={tag:t.tagName||'',id:t.id||'',"
+    @"cls:(typeof t.className==='string'?t.className:'').slice(0,120),"
+    @"txt:(t.textContent||t.innerText||'').trim().slice(0,60),"
+    @"html:(t.outerHTML||'').slice(0,280)};"
+    @"var p=t;for(var i=0;i<5&&p;i++){var a=p.getAttribute&&(p.getAttribute('data-action')||p.getAttribute('onclick'));"
+    @"if(a||p.tagName==='BUTTON'||p.tagName==='A'){info.clickable={tag:p.tagName,id:p.id||'',"
+    @"cls:(typeof p.className==='string'?p.className:'').slice(0,120),html:(p.outerHTML||'').slice(0,280)};break;}p=p.parentElement;}"
+    @"window.__fjClicks.push(info);if(window.__fjClicks.length>20)window.__fjClicks.shift();"
+    @"}catch(err){}},true);}"
+    @"var out=[];var all=document.querySelectorAll('*');"
+    @"for(var i=0;i<all.length;i++){var e=all[i];var txt=(e.textContent||e.innerText||'').trim();"
+    @"if(txt&&txt.length<=20&&(txt.indexOf('加好友')>=0||txt.indexOf('加为好友')>=0||txt.indexOf('添加')>=0||txt.indexOf('好友')>=0)){"
+    @"var r=e.getBoundingClientRect();if(r.width>0&&r.height>0){"
+    @"out.push({tag:e.tagName,id:e.id||'',cls:(typeof e.className==='string'?e.className:'').slice(0,100),"
+    @"txt:txt,html:(e.outerHTML||'').slice(0,250),x:Math.round(r.left),y:Math.round(r.top)});}}"
+    @"}return JSON.stringify({url:location.href,btns:out.slice(0,15)});"
+    @"}catch(err){return 'ERR:'+err.message;}})()";
+    fjProbeEvalJS(bridge, js, @"DOM按钮");
+}
+
+// 读取已捕获的点击事件（用户手动点加好友后调用）
+static void fjProbeReadClicks(id bridge) {
+    NSString *js = @"(function(){try{return JSON.stringify({clicks:(window.__fjClicks||[]).slice(-12)});}"
+                   @"catch(err){return 'ERR:'+err.message;}})()";
+    fjProbeEvalJS(bridge, js, @"点击记录");
+}
+
+// 新分享码会话开始探测：延迟安装 click hook + 抓 DOM，并在几个时间点读点击记录
+static void fjProbeBegin(id bridge, NSString *shareId) {
+    if (!bridge || !shareId.length) return;
+    if ([shareId isEqualToString:sFJProbeShareId]) return; // 同一次扫码只探测一次
+    sFJProbeShareId = shareId;
+    if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
+    [sFJProbeOps removeAllObjects];
+    fjRecord(@"[探测] 已开启加好友取证（只记录，不自动加），请正常手动点『加好友』");
+    __weak id weakBridge = bridge;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        fjProbeInstallClickHook(weakBridge);
+    });
+    // 多点几次读取，覆盖用户点加好友的时刻
+    for (int i = 1; i <= 6; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            fjProbeReadClicks(weakBridge);
+        });
+    }
 }
 
 // 是否是需要重点探测的内容（扫码 / 加好友 / userId / 森林首页）
@@ -409,7 +542,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v6.5";
+    title.text = @"🎯 加好友·进森林 v7.0-probe";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -701,6 +834,13 @@ static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
         // 【v4.3】BridgeURL 是当前打开的页面 URL，可靠；走严格函数（带 fxyoushangjiao 约束）
         fjUpdateTargetFromPageURL(urlStr);
         // msgStr 里可能含多个 pushWindow（含收能量遍历），不从中抓 userId，避免污染目标
+        // 【v7.0-probe】抓 JS→原生里"非查询"调用（加好友接口就在这里）
+        fjProbeOutgoingMsg(msg);
+        // 【v7.0-probe】进入对方森林页后，开启 DOM/点击取证
+        if (sFJTargetLocked && sFJPendingShareId.length &&
+            [urlStr containsString:@"friendHome.html"] && [urlStr containsString:@"fxyoushangjiao"]) {
+            fjProbeBegin(self, sFJPendingShareId);
+        }
     } @catch (NSException *e) {}
     if (origFJFlush) origFJFlush(self, _cmd, msg, url);
 }
@@ -730,7 +870,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友进森林插件 v6.5 已加载（纯手动：扫码记住对方，自己点按钮才跳，长按看日志）");
+        fjRecord(@"🚀 加好友插件 v7.0-probe 已加载（手动跳转 + 加好友取证：只记录接口/DOM，不自动加）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -790,6 +930,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v6.5 installed (manual jump only, no auto jump, long-press for log).");
+        NSLog(@"[FriendJump] v7.0-probe installed (manual jump + add-friend probe, no auto add).");
     }
 }
