@@ -35,6 +35,12 @@ static const void *FJPanelTagKey = &FJPanelTagKey;
 
 #pragma mark - 可设置项
 // 【v6.5】已取消«自动跳转»开关：扫码只记录目标，是否跳转完全由用户点按钮决定。
+// 【v8.0】自动加好友开关（默认开）：进对方森林后自动点"加好友"按钮
+static NSString * const FJAutoAddKey = @"FJAutoAddEnabled";
+static BOOL fjAutoAddEnabled(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    return [d objectForKey:FJAutoAddKey] ? [d boolForKey:FJAutoAddKey] : YES;
+}
 
 #pragma mark - 独立探测日志（内存 + 沙盒文件，不依赖 AntForestManager）
 
@@ -53,6 +59,9 @@ static BOOL sFJFriendFound = NO;           // 是否在回包里确认「已是�
 static id sFJCurrentBridge = nil;          // 最近活跃的 bridge（用于精准定位当前 webview 注入）
 static BOOL sFJTargetLocked = NO;          // 目标是否已锁定。锁定后任何回包/URL 都不得覆盖，直到新扫码会话
 
+// 【v8.0】自动加好友：每次扫码只自动点一次，避免重复
+static NSString *sFJAutoAddDoneFor = nil;
+
 // 【v7.0-probe】加好友探测：一次性取证，避免重复注入 JS 刷屏
 static NSString *sFJProbeShareId = nil;    // 已探测过 DOM 的 shareId
 static NSMutableSet<NSString *> *sFJProbeOps = nil; // 已记录的 JS→原生 op（去重）
@@ -62,6 +71,7 @@ static BOOL sFJProbeClickHookInstalled = NO; // DOM click 监听是否已注入
 static void fjRefreshButtonLook(void);             // 【v6.4】锁定目标后按钮换"可跳"外观
 static void fjToast(NSString *text);               // 轻提示（定义在下方）
 static id fjWebViewForBridge(id bridge);           // 【v7.0-probe】探测 JS 注入需要（定义在下方）
+static void fjAutoAddFriend(id bridge);            // 【v8.0】自动加好友（定义在下方）
 
 static NSString *fjNow(void) {
     NSDateFormatter *f = [[NSDateFormatter alloc] init];
@@ -275,7 +285,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[探测] 已开启加好友取证（只记录，不自动加），请正常手动点『加好友』");
+    fjRecord(@"[v8.0] 已锁定对方，正在自动尝试点『加好友』（面板可关闭自动加）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -286,6 +296,72 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
             fjProbeReadClicks(weakBridge);
         });
     }
+    // 【v8.0】自动加好友：在 1.5s / 3s / 5s 三次尝试，等待"加好友"按钮渲染。
+    // fjAutoAddFriend 内部按 uid 去重，点成功后不再重复。
+    if (fjAutoAddEnabled()) {
+        NSArray *delays = @[@1.5, @3.0, @5.0];
+        for (NSNumber *d in delays) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                fjAutoAddFriend(weakBridge);
+            });
+        }
+    }
+}
+
+#pragma mark - 【v8.0】自动加好友：模拟点击对方森林的"加好友"按钮
+// 依据 v7.0 抓到的真实 DOM：
+//   <div class="addFriendAction___S96sp" role="button" aria-label="加好友" __uepelementid="2"></div>
+// 该按钮文字在 aria-label 里、正文为空，故用 aria-label / class 前缀定位，多策略兜底。
+static void fjAutoAddFriend(id bridge) {
+    if (!fjAutoAddEnabled()) return;
+    NSString *uid = sFJPendingUserId ?: @"";
+    if (!uid.length) return;
+    // 同一次扫码（同一 userId）只自动点一次，避免重复触发
+    if ([uid isEqualToString:sFJAutoAddDoneFor]) {
+        fjRecord(@"[自动加] 本次目标已点过加好友，跳过");
+        return;
+    }
+    id webview = fjWebViewForBridge(bridge);
+    if (!webview) {
+        fjRecord(@"[自动加] 未定位到 webview，跳过");
+        return;
+    }
+    NSString *js =
+    @"(function(){try{"
+    @"var b=document.querySelector('[role=\"button\"][aria-label=\"加好友\"]');"
+    @"if(!b)b=document.querySelector('[aria-label=\"加好友\"]');"
+    @"if(!b)b=document.querySelector('[class*=\"addFriendAction\"]');"
+    @"if(!b){var all=document.querySelectorAll('[role=button]');"
+    @"for(var i=0;i<all.length;i++){var a=all[i].getAttribute('aria-label')||'';"
+    @"if(a.indexOf('加好友')>=0||a.indexOf('加为好友')>=0||a.indexOf('添加')>=0){b=all[i];break;}}}"
+    @"if(!b)return 'NOTFOUND';"
+    @"var r=b.getBoundingClientRect();"
+    @"var x=r.left+r.width/2,y=r.top+r.height/2;"
+    @"function fire(t){try{b.dispatchEvent(new MouseEvent(t,{bubbles:true,cancelable:true,view:window,clientX:x,clientY:y}));}catch(e){}}"
+    @"fire('mousedown');fire('mouseup');fire('click');"
+    @"if(typeof b.click==='function'){try{b.click();}catch(e){}}"
+    @"return 'CLICKED '+(b.getAttribute('aria-label')||'')+' | '+(b.className||'').slice(0,60);"
+    @"}catch(e){return 'ERR:'+e.message;}})()";
+    SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, ^(id result, NSError *error) {
+        @try {
+            NSString *s = [result isKindOfClass:NSString.class] ? (NSString *)result : fjStringify(result);
+            if (error) { fjRecord([NSString stringWithFormat:@"[自动加] JS错误: %@", error.localizedDescription]); return; }
+            if ([s hasPrefix:@"CLICKED"]) {
+                sFJAutoAddDoneFor = uid;
+                fjRecord([NSString stringWithFormat:@"[自动加] ✅ 已自动点加好友（%@），等对方通过即可", s]);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    fjToast(@"已自动点『加好友』，等对方通过");
+                    UINotificationFeedbackGenerator *n = [[UINotificationFeedbackGenerator alloc] init];
+                    [n notificationOccurred:UINotificationFeedbackTypeSuccess];
+                });
+            } else if ([s isEqualToString:@"NOTFOUND"]) {
+                fjRecord(@"[自动加] 页面暂无『加好友』按钮（可能已是好友或未加载完）");
+            } else {
+                fjRecord([NSString stringWithFormat:@"[自动加] 结果: %@", s ?: @"空"]);
+            }
+        } @catch (NSException *e) {}
+    });
 }
 
 // 是否是需要重点探测的内容（扫码 / 加好友 / userId / 森林首页）
@@ -542,7 +618,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v7.0-probe";
+    title.text = @"🎯 加好友·进森林 v8.0";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -555,7 +631,7 @@ static void fjShowPanel(void) {
     [closeBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) { fjClosePanel(); }] forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:closeBtn];
 
-    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(14, 52, w - 28, h - 186)];
+    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(14, 52, w - 28, h - 240)];
     tv.text = body;
     tv.textColor = [UIColor colorWithRed:0.82 green:0.88 blue:0.95 alpha:1.0];
     tv.font = [UIFont systemFontOfSize:12];
@@ -581,9 +657,36 @@ static void fjShowPanel(void) {
     }] forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:clearBtn];
 
+    // 【v8.0】自动加好友开关
+    __block UIButton *addSw = [UIButton buttonWithType:UIButtonTypeCustom];
+    BOOL addOn = fjAutoAddEnabled();
+    addSw.tag = addOn ? 1 : 0;
+    addSw.frame = CGRectMake(14, h - 174, w - 28, 40);
+    addSw.layer.cornerRadius = 10;
+    addSw.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    void (^refreshAddSw)(void) = ^{
+        BOOL on = (addSw.tag == 1);
+        addSw.backgroundColor = on ? [UIColor colorWithRed:0.12 green:0.42 blue:0.24 alpha:1.0]
+                                   : [UIColor colorWithRed:0.28 green:0.28 blue:0.30 alpha:1.0];
+        [addSw setTitle:[NSString stringWithFormat:@"自动加好友（进对方森林自动点『加好友』）   %@", on ? @"开 ✅" : @"关"]
+               forState:UIControlStateNormal];
+        [addSw setTitleColor:on ? [UIColor colorWithRed:0.55 green:1.0 blue:0.6 alpha:1.0] : [UIColor lightGrayColor]
+             forState:UIControlStateNormal];
+    };
+    refreshAddSw();
+    [addSw addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        BOOL on = (addSw.tag == 0);
+        addSw.tag = on ? 1 : 0;
+        [NSUserDefaults.standardUserDefaults setBool:on forKey:FJAutoAddKey];
+        refreshAddSw();
+        fjToast(on ? @"自动加好友：开" : @"自动加好友：关");
+        sFJAutoAddDoneFor = nil;  // 切换开关后允许重新触发
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:addSw];
+
     // 【v6.5】主操作：加完好友点这里进对方森林（插件不再自动跳）
     UIButton *jumpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    jumpBtn.frame = CGRectMake(14, h - 118, w - 28, 44);
+    jumpBtn.frame = CGRectMake(14, h - 126, w - 28, 44);
     NSString *jumpTitle = @"➡️ 进入对方森林";
     if (sFJPendingUserId.length >= 4) {
         jumpTitle = [jumpTitle stringByAppendingFormat:@" ···%@", [sFJPendingUserId substringFromIndex:sFJPendingUserId.length - 4]];
@@ -604,7 +707,7 @@ static void fjShowPanel(void) {
     [card addSubview:jumpBtn];
 
     UIButton *copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    copyBtn.frame = CGRectMake(14, h - 64, w - 28, 44);
+    copyBtn.frame = CGRectMake(14, h - 72, w - 28, 44);
     [copyBtn setTitle:@"复制全部日志" forState:UIControlStateNormal];
     copyBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
     [copyBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
@@ -870,7 +973,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v7.0-probe 已加载（手动跳转 + 加好友取证：只记录接口/DOM，不自动加）");
+        fjRecord(@"🚀 加好友插件 v8.0 已加载（进对方森林自动点加好友 + 手动跳转；面板可关自动加）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -930,6 +1033,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v7.0-probe installed (manual jump + add-friend probe, no auto add).");
+        NSLog(@"[FriendJump] v8.0 installed (auto-click add-friend + manual jump).");
     }
 }

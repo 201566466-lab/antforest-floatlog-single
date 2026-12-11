@@ -9,7 +9,7 @@ FARM_IOS14_TARGET := build/AntForestFarmOnly-$(VERSION)-iOS14.dylib
 FRIEND_TARGET := build/AntForestFriendProbe-$(VERSION).dylib
 FRIEND_IOS14_TARGET := build/AntForestFriendProbe-$(VERSION)-iOS14.dylib
 # 完全独立的加好友插件（单文件、自包含、可与全能版共存）
-JUMP_VERSION := v7.0-probe
+JUMP_VERSION := v8.0
 JUMP_TARGET := build/AntForestFriendJump-$(JUMP_VERSION).dylib
 JUMP_IOS14_TARGET := build/AntForestFriendJump-$(JUMP_VERSION)-iOS14.dylib
 SOURCES := PortEntry.m antforest/AntForestManager.m antforest/AFFloatLogView.m antforest/StepSimulator.m antforest/DebugTool/Tool.m antforest/DebugTool/UIView+Toast.m
