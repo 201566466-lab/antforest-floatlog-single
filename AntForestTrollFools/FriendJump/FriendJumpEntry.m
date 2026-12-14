@@ -63,6 +63,7 @@ static BOOL sFJTargetLocked = NO;          // 目标是否已锁定。锁定后�
 static NSString *sFJAutoAddDoneFor = nil;
 // 【v8.2】资料页底部原生「加好友」按钮已点（阶段2）
 static NSString *sFJNativeAddDoneFor = nil;
+static NSTimeInterval sFJStage1At = 0;      // 【v8.8】阶段1(进资料页)完成时刻，用于超时重试
 // 【v8.1】自动加好友持续轮询：页面加载慢时，1.5/3/5s 三次早就过了，按钮还没渲染。
 //         改为锁定目标后每 1.2s 尝试一次，直到点上或超时，覆盖页面加载完成时刻。
 static dispatch_source_t sFJAddTimer = nil;
@@ -81,6 +82,7 @@ static void fjToast(NSString *text);               // 轻提示（定义在下�
 static id fjWebViewForBridge(id bridge);           // 【v7.0-probe】探测 JS 注入需要（定义在下方）
 static BOOL fjAutoAddFriend(id bridge);            // 【v8.1】自动加好友，返回是否点到（定义在下方）
 static BOOL fjClickNativeAddFriend(void);          // 【v8.2】点击资料页底部原生「加好友」按钮
+static void fjClickAddFriendH5(void);              // 【v8.8】H5 兜底点资料页「加好友」（定义在下方）
 static void fjStartAddTimer(NSString *uid);        // 【v8.1】持续轮询定时器
 static void fjStopAddTimer(void);
 static UIWindow *fjKeyWindow(void);                // 【v8.2】取前台 keyWindow（定义在下方）
@@ -299,7 +301,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v8.7] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
+    fjRecord(@"[v8.8] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -335,7 +337,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v8.7] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v8.8] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -349,14 +351,30 @@ static void fjStartAddTimer(NSString *uid) {
         if (![sFJAddTargetUid isEqualToString:sFJAutoAddDoneFor]) {
             fjAutoAddFriend(bridge);
         }
-        // 【v8.7】阶段1 验证成功(按钮消失)即视为加好友完成，立刻停表，不再跑阶段2，避免误点。
-        // 阶段2(原生资料页按钮)仅作兜底：阶段1等了够久(tick>=12≈14s)仍没成功才试一次。
+        // 【v8.8】唯一成功信号 = 回包确认已是好友(isMyFriend=1)。阶段1「进资料页」绝不算成功！
+        if (sFJFriendFound && sFJPendingUserId.length && [sFJAddTargetUid isEqualToString:sFJPendingUserId]) {
+            fjRecord(@"[自动加] 🎉 已确认成为好友，停止轮询");
+            fjStopAddTimer();
+            return;
+        }
+        // 【阶段2 v8.8】阶段1点了森林页按钮(已进资料页)后，立即每轮点资料页『加好友』按钮。
+        // 原生按钮 + H5 两条路都试，直到成为好友。不再等 tick>=12。
         BOOL stage1Done = [sFJAddTargetUid length] && [sFJAddTargetUid isEqualToString:sFJAutoAddDoneFor];
-        if (!stage1Done && sFJAddTick >= 12 && ![sFJAddTargetUid isEqualToString:sFJNativeAddDoneFor]) {
-            fjClickNativeAddFriend();
+        if (stage1Done) {
+            // 若进资料页已超10s还没成功，重置两阶段标记，回去重新点森林按钮/重新进资料页
+            if (sFJStage1At > 0 && [NSDate date].timeIntervalSinceReferenceDate - sFJStage1At > 10) {
+                fjRecord(@"[自动加2] ↻ 资料页10s未成功，重置两阶段重试");
+                sFJAutoAddDoneFor = nil;
+                sFJNativeAddDoneFor = nil;
+                sFJStage1At = 0;
+                fjAutoAddFriend(bridge);
+            } else {
+                fjClickNativeAddFriend();   // 内部已按 sFJNativeAddDoneFor 去重
+                fjClickAddFriendH5();       // H5 兜底（touch 序列，内部按 URL 去重）
+            }
         }
         sFJAddTick++;
-        BOOL done = stage1Done || [sFJAddTargetUid isEqualToString:sFJNativeAddDoneFor];
+        BOOL done = NO;  // 只有 sFJFriendFound 才算完成（见上）
         if (done || sFJAddTick >= FJAddMaxTicks) {
             if (!done && sFJAddTick >= FJAddMaxTicks) {
                 fjRecord([NSString stringWithFormat:@"[自动加] ⏱ 轮询超时（阶段1H5=%@ 阶段2原生=%@）",
@@ -433,27 +451,12 @@ static BOOL fjAutoAddFriend(id bridge) {
             if (error) { fjRecord([NSString stringWithFormat:@"[自动加] JS错误: %@", error.localizedDescription]); return; }
             if ([s hasPrefix:@"TAPPED"]) {
                 didClick = YES;
-                fjRecord([NSString stringWithFormat:@"[自动加1] 已发触摸序列(%@)，等验证", s]);
-                __weak id wv = webview;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    id w = wv ?: fjWebViewForBridge(sFJCurrentBridge);
-                    if (!w) return;
-                    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(w, evaluate, vjs, ^(id rr, NSError *ee) {
-                        @try {
-                            if (ee) return;
-                            NSString *vs = [rr isKindOfClass:NSString.class] ? (NSString *)rr : fjStringify(rr);
-                            if ([vs hasPrefix:@"SUCCESS"]) {
-                                if (![uid isEqualToString:sFJAutoAddDoneFor]) {
-                                    sFJAutoAddDoneFor = [uid copy];
-                                    fjRecord([NSString stringWithFormat:@"[自动加1] ✅ 加好友成功(%@)", vs]);
-                                    dispatch_async(dispatch_get_main_queue(), ^{ fjToast(@"好友已添加 ✅"); });
-                                }
-                            } else if (sFJAddTick % 4 == 0) {
-                                fjRecord([NSString stringWithFormat:@"[自动加1] 待确认(%@)", vs]);
-                            }
-                        } @catch (NSException *e) {}
-                    });
-                });
+                // v8.8: 点到森林页按钮 = 已进入资料页,绝不等于加好友成功。只标记阶段1完成。
+                if (![uid isEqualToString:sFJAutoAddDoneFor]) {
+                    sFJAutoAddDoneFor = [uid copy];
+                    sFJStage1At = [NSDate date].timeIntervalSinceReferenceDate;
+                    fjRecord([NSString stringWithFormat:@"[自动加1] OK 已点森林加好友进资料页(%@),转阶段2", s]);
+                }
             } else if ([s hasPrefix:@"NOTFOUND"] || [s hasPrefix:@"INVISIBLE"]) {
                 if (sFJAddTick % 10 == 0) fjRecord(@"[自动加] 仍在等『加好友』按钮出现…");
             } else if (![s hasPrefix:@"ALREADY"]) {
@@ -606,7 +609,12 @@ static void fjClickAddFriendH5(void) {
     @"if(!(hit(al)||hit(t)))continue;"
     @"if((al+t).indexOf('自动')>=0)continue;"
     @"window.__fjAdd2Clicked=true;var x=r.left+r.width/2,y=r.top+r.height/2;"
-    @"['mousedown','mouseup','click'].forEach(function(k){try{e.dispatchEvent(new MouseEvent(k,{bubbles:true,cancelable:true,view:window,clientX:x,clientY:y}));}catch(er){}});"
+    @"function mkE(k){try{var T=window.Touch,TE=window.TouchEvent;if((k==='touchstart'||k==='touchend')&&T&&TE){"
+    @"var tt=new T({identifier:1,target:e,clientX:x,clientY:y,pageX:x,pageY:y});"
+    @"var o={touches:[tt],targetTouches:[tt],changedTouches:[tt],bubbles:true,cancelable:true};"
+    @"if(k==='touchend'){o.touches=[];o.targetTouches=[];}"
+    @"return new TE(k,o);}return new MouseEvent(k,{bubbles:true,cancelable:true,view:window,clientX:x,clientY:y});}catch(er){return null;}}"
+    @"['touchstart','mousedown','touchend','mouseup','click'].forEach(function(k){var ev=mkE(k);if(ev)try{e.dispatchEvent(ev);}catch(er){}});"
     @"try{if(typeof e.click==='function')e.click();}catch(er){}"
     @"return 'CLICKED2 tag='+e.tagName+' al='+al+' t='+t+' cls='+(e.className||'').slice(0,50);}"
     @"return 'NOTFOUND2';}catch(er){return 'ERR2:'+er.message;}})()";
@@ -975,7 +983,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v8.7";
+    title.text = @"🎯 加好友·进森林 v8.8";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1248,6 +1256,7 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
                     fjStopAddTimer();
                     sFJAutoAddDoneFor = nil;
                     sFJNativeAddDoneFor = nil;
+                    sFJStage1At = 0;
                     sFJProbeShareId = nil;
                     sFJProbeClickHookInstalled = NO;
                     if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
@@ -1337,7 +1346,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v8.7 已加载（touch序列模拟真点击 + 按钮消失判定成功）");
+        fjRecord(@"🚀 加好友插件 v8.8 已加载（两段式：进资料页后持续点资料页加好友，回包确认成功）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1397,6 +1406,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v8.7 installed (touch+touch events, verify by button gone).");
+        NSLog(@"[FriendJump] v8.8 installed (two-stage, verify by isMyFriend back-packet).");
     }
 }
