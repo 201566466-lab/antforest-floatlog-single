@@ -297,7 +297,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v8.2] 已锁定对方：①点森林加好友 ②进资料页点原生加好友（面板可关）");
+    fjRecord(@"[v8.3] 已锁定对方：①点森林加好友 ②资料页点加好友(原生/H5)（面板可关）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -424,40 +424,51 @@ static BOOL fjAutoAddFriend(id bridge) {
     return didClick;
 }
 
-#pragma mark - 【v8.2】阶段2：点击支付宝好友资料页底部的原生「加好友」按钮
-// 阶段1点完森林 H5「加好友」后会跳到原生「好友资料页」（截图：威威/编辑备注/更多资料/
-// 资金往来记录，底部 发红包/去转账/加好友）。底部这三个是原生 UIButton，JS 注入够不到，
-// 必须遍历原生 view 树点击。安全约束：只在确认是「资料页」时才点，避免误点别处的"加好友"。
-static BOOL fjViewHasProfileHint(UIView *view, NSInteger depth) {
-    if (!view || depth > 12) return NO;
-    if ([view isKindOfClass:[UILabel class]]) {
-        NSString *t = ((UILabel *)view).text ?: @"";
-        if ([t isEqualToString:@"编辑备注"] || [t isEqualToString:@"更多资料"] ||
-            [t isEqualToString:@"资金往来记录"] || [t isEqualToString:@"动态"] ||
-            [t containsString:@"账户"] || [t containsString:@"支付宝账户"]) return YES;
-    }
-    NSString *al = view.accessibilityLabel ?: @"";
-    if ([al isEqualToString:@"编辑备注"] || [al isEqualToString:@"更多资料"]) return YES;
-    for (UIView *sub in view.subviews) if (fjViewHasProfileHint(sub, depth + 1)) return YES;
-    return NO;
-}
-
-// 递归找标题为「加好友」的原生 UIButton；isProfile 时才会被点击
-static UIButton *fjFindNativeAddBtn(UIView *view, NSInteger depth) {
-    if (!view || depth > 16) return nil;
+#pragma mark - 【v8.3】阶段2：点击好友资料页底部的「加好友」按钮（原生优先 + H5 兜底）
+// v8.2 失败原因：资料页特征写死找 UILabel("编辑备注/资金往来记录")，但支付宝资料页
+// 这些多半不是普通 UILabel，识别不到 → 门槛没过 → 根本没去点按钮。
+// v8.3：去掉脆弱的文字门槛。森林页是 H5（"加好友"是 webview 里的 div，不是原生 UIButton），
+//       所以一旦出现标题含"加好友"的原生 UIButton，基本可断定已到资料页 → 直接点。
+//       并把当前所有原生按钮标题打进日志，便于下次定位页面真实结构。
+static void fjCollectButtons(UIView *view, NSInteger depth, NSMutableArray<UIButton *> *out, NSMutableArray<NSString *> *titles) {
+    if (!view || depth > 20) return;
+    if (view.tag == FJButtonTag || view.tag == 942206) return; // 跳过本插件自己的 UI
     if ([view isKindOfClass:[UIButton class]] && !view.hidden && view.alpha > 0.01) {
         UIButton *b = (UIButton *)view;
         NSString *t = b.currentTitle ?: @"";
-        NSString *al = b.accessibilityLabel ?: @"";
-        if ([t isEqualToString:@"加好友"] || [t isEqualToString:@"加为好友"] ||
-            [t isEqualToString:@"添加好友"] || [al isEqualToString:@"加好友"] ||
-            [al isEqualToString:@"加为好友"]) return b;
+        if (t.length && titles && titles.count < 40) [titles addObject:t];
+        [out addObject:b];
     }
-    for (UIView *sub in view.subviews) {
-        UIButton *f = fjFindNativeAddBtn(sub, depth + 1);
-        if (f) return f;
-    }
-    return nil;
+    for (UIView *sub in view.subviews) fjCollectButtons(sub, depth + 1, out, titles);
+}
+
+// H5 兜底：资料页若是 render.alipay.com 的 H5，注入 JS 点文字为"加好友"的按钮。
+// 用独立标记 __fjAdd2Clicked，且严格匹配 textContent==="加好友"（森林那个 div 正文为空，不会误点）。
+static void fjClickAddFriendH5(void) {
+    id webview = fjWebViewForBridge(sFJCurrentBridge);
+    if (!webview) return;
+    NSString *js =
+    @"(function(){try{"
+    @"if(window.__fjAdd2Clicked)return 'ALREADY';"
+    @"var all=document.querySelectorAll('button,[role=button],div,span,a');"
+    @"for(var i=0;i<all.length;i++){var e=all[i];var r=e.getBoundingClientRect();"
+    @"if(r.width<=0||r.height<=0)continue;var t=(e.textContent||'').trim();"
+    @"if(t==='加好友'||t==='加为好友'||t==='添加好友'){"
+    @"window.__fjAdd2Clicked=true;var x=r.left+r.width/2,y=r.top+r.height/2;"
+    @"['mousedown','mouseup','click'].forEach(function(k){try{e.dispatchEvent(new MouseEvent(k,{bubbles:true,cancelable:true,view:window,clientX:x,clientY:y}));}catch(er){}});"
+    @"try{if(typeof e.click==='function')e.click();}catch(er){}"
+    @"return 'CLICKED2 tag='+e.tagName;}}return 'NOTFOUND2';}catch(er){return 'ERR2:'+er.message;}})()";
+    SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, ^(id result, NSError *error) {
+        @try {
+            NSString *s = [result isKindOfClass:NSString.class] ? (NSString *)result : fjStringify(result);
+            if ([s hasPrefix:@"CLICKED2"] && ![sFJAddTargetUid isEqualToString:sFJNativeAddDoneFor]) {
+                sFJNativeAddDoneFor = sFJAddTargetUid;
+                fjRecord([NSString stringWithFormat:@"[自动加2] ✅ H5点了资料页『加好友』(%@)", s]);
+                dispatch_async(dispatch_get_main_queue(), ^{ fjToast(@"已点『加好友』，等对方通过"); });
+            }
+        } @catch (NSException *e) {}
+    });
 }
 
 static BOOL fjClickNativeAddFriend(void) {
@@ -465,20 +476,33 @@ static BOOL fjClickNativeAddFriend(void) {
     if (!uid.length || [uid isEqualToString:sFJNativeAddDoneFor]) return NO;
     UIWindow *win = fjKeyWindow();
     if (!win) return NO;
-    // 安全约束：确认当前是好友资料页，否则不点（防止在森林页/别处误点"加好友"）
-    if (!fjViewHasProfileHint(win, 0)) {
-        if (sFJAddTick % 8 == 0) fjRecord(@"[自动加2] 等待好友资料页出现（当前页面无资料页特征）");
-        return NO;
+    NSMutableArray<UIButton *> *btns = [NSMutableArray array];
+    NSMutableArray<NSString *> *titles = [NSMutableArray array];
+    fjCollectButtons(win, 0, btns, titles);
+    // 诊断：每 6 次轮询打一次当前页面所有原生按钮标题，便于看清资料页结构
+    if (sFJAddTick % 6 == 0) {
+        fjRecord([NSString stringWithFormat:@"[自动加2] 当前原生按钮: %@", [titles componentsJoinedByString:@" | "]]);
     }
-    UIButton *btn = fjFindNativeAddBtn(win, 0);
-    if (!btn) {
-        if (sFJAddTick % 8 == 0) fjRecord(@"[自动加2] 资料页已到，但未找到原生『加好友』按钮");
+    // 找标题含"加好友"的按钮（排除本插件"自动加好友"开关文案）
+    UIButton *target = nil;
+    for (UIButton *b in btns) {
+        NSString *t = b.currentTitle ?: @"";
+        NSString *al = b.accessibilityLabel ?: @"";
+        BOOL isAdd = ([t rangeOfString:@"加好友"].location != NSNotFound && [t rangeOfString:@"自动"].location == NSNotFound) ||
+                     ([al rangeOfString:@"加好友"].location != NSNotFound && [al rangeOfString:@"自动"].location == NSNotFound);
+        BOOL isOther = ([t rangeOfString:@"加为好友"].location != NSNotFound) || ([al rangeOfString:@"加为好友"].location != NSNotFound);
+        if (isAdd || isOther) { target = b; break; }
+    }
+    if (!target) {
+        // 原生按钮里没有 → 资料页可能是 H5，走 H5 兜底
+        if (sFJAddTick % 6 == 0) fjRecord(@"[自动加2] 原生无加好友按钮，尝试 H5 兜底");
+        fjClickAddFriendH5();
         return NO;
     }
     sFJNativeAddDoneFor = uid;
-    NSString *info = [NSString stringWithFormat:@"title=%@ al=%@", btn.currentTitle ?: @"", btn.accessibilityLabel ?: @""];
+    NSString *info = [NSString stringWithFormat:@"title=%@ al=%@", target.currentTitle ?: @"", target.accessibilityLabel ?: @""];
     fjRecord([NSString stringWithFormat:@"[自动加2] ✅ 已点资料页原生『加好友』(%@)，好友申请已发出", info]);
-    [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+    [target sendActionsForControlEvents:UIControlEventTouchUpInside];
     dispatch_async(dispatch_get_main_queue(), ^{
         fjToast(@"已点『加好友』，等对方通过");
         UINotificationFeedbackGenerator *n = [[UINotificationFeedbackGenerator alloc] init];
@@ -744,7 +768,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v8.2";
+    title.text = @"🎯 加好友·进森林 v8.3";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1106,7 +1130,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v8.2 已加载（两段式自动加：森林H5→资料页原生加好友 + 手动跳转）");
+        fjRecord(@"🚀 加好友插件 v8.3 已加载（两段式自动加：森林H5→资料页加好友(原生+H5兜底) + 手动跳转）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1166,6 +1190,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v8.2 installed (two-stage auto-add: H5 then native + manual jump).");
+        NSLog(@"[FriendJump] v8.3 installed (two-stage auto-add: H5 then native/H5 fallback + manual jump).");
     }
 }
