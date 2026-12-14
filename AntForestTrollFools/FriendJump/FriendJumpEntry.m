@@ -262,8 +262,8 @@ static void fjProbeInstallClickHook(id bridge) {
     NSString *js =
     @"(function(){try{"
     @"if(!window.__fjClickInstalled){window.__fjClickInstalled=true;window.__fjClicks=[];"
-    @"document.addEventListener('click',function(e){try{"
-    @"var t=e.target;var info={tag:t.tagName||'',id:t.id||'',"
+    @"window.__fjOnEv=function(e){try{"
+    @"var t=e.target;var info={ev:e.type,tag:t.tagName||'',id:t.id||'',"
     @"cls:(typeof t.className==='string'?t.className:'').slice(0,120),"
     @"txt:(t.textContent||t.innerText||'').trim().slice(0,60),"
     @"html:(t.outerHTML||'').slice(0,280)};"
@@ -271,7 +271,9 @@ static void fjProbeInstallClickHook(id bridge) {
     @"if(a||p.tagName==='BUTTON'||p.tagName==='A'){info.clickable={tag:p.tagName,id:p.id||'',"
     @"cls:(typeof p.className==='string'?p.className:'').slice(0,120),html:(p.outerHTML||'').slice(0,280)};break;}p=p.parentElement;}"
     @"window.__fjClicks.push(info);if(window.__fjClicks.length>20)window.__fjClicks.shift();"
-    @"}catch(err){}},true);}"
+    @"}catch(err){}};"
+    @"document.addEventListener('click',window.__fjOnEv,true);"
+    @"document.addEventListener('touchend',window.__fjOnEv,true);}"
     @"var out=[];var all=document.querySelectorAll('*');"
     @"for(var i=0;i<all.length;i++){var e=all[i];var txt=(e.textContent||e.innerText||'').trim();"
     @"if(txt&&txt.length<=20&&(txt.indexOf('加好友')>=0||txt.indexOf('加为好友')>=0||txt.indexOf('添加')>=0||txt.indexOf('好友')>=0)){"
@@ -297,9 +299,9 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v8.6] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
+    fjRecord(@"[v8.7] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
     __weak id weakBridge = bridge;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
     });
     // 多点几次读取，覆盖用户点加好友的时刻
@@ -333,7 +335,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v8.6] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v8.7] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -347,15 +349,14 @@ static void fjStartAddTimer(NSString *uid) {
         if (![sFJAddTargetUid isEqualToString:sFJAutoAddDoneFor]) {
             fjAutoAddFriend(bridge);
         }
-        // 【阶段2 v8.2】资料页底部原生「加好友」按钮（JS 够不到，遍历原生 view 点击）
-        // 只有阶段1已点、才去找资料页的原生按钮，避免误点别的页面
-        if ([sFJAddTargetUid length] && [sFJAddTargetUid isEqualToString:sFJAutoAddDoneFor]
-            && ![sFJAddTargetUid isEqualToString:sFJNativeAddDoneFor]) {
+        // 【v8.7】阶段1 验证成功(按钮消失)即视为加好友完成，立刻停表，不再跑阶段2，避免误点。
+        // 阶段2(原生资料页按钮)仅作兜底：阶段1等了够久(tick>=12≈14s)仍没成功才试一次。
+        BOOL stage1Done = [sFJAddTargetUid length] && [sFJAddTargetUid isEqualToString:sFJAutoAddDoneFor];
+        if (!stage1Done && sFJAddTick >= 12 && ![sFJAddTargetUid isEqualToString:sFJNativeAddDoneFor]) {
             fjClickNativeAddFriend();
         }
         sFJAddTick++;
-        // 两阶段都完成才算 done
-        BOOL done = [sFJAddTargetUid length] && [sFJAddTargetUid isEqualToString:sFJNativeAddDoneFor];
+        BOOL done = stage1Done || [sFJAddTargetUid isEqualToString:sFJNativeAddDoneFor];
         if (done || sFJAddTick >= FJAddMaxTicks) {
             if (!done && sFJAddTick >= FJAddMaxTicks) {
                 fjRecord([NSString stringWithFormat:@"[自动加] ⏱ 轮询超时（阶段1H5=%@ 阶段2原生=%@）",
@@ -376,52 +377,86 @@ static BOOL fjAutoAddFriend(id bridge) {
     if (!fjAutoAddEnabled()) return NO;
     NSString *uid = sFJPendingUserId ?: @"";
     if (!uid.length) return NO;
-    if ([uid isEqualToString:sFJAutoAddDoneFor]) return YES; // 已点过，停止轮询
+    if ([uid isEqualToString:sFJAutoAddDoneFor]) return YES; // 已确认成功
     id webview = fjWebViewForBridge(bridge ?: sFJCurrentBridge);
-    if (!webview) return NO;  // 页面还没加载好 / bridge 还没就绪，下次轮询再试
-    // 【v8.1】增强定位：v7.0 抓到的真实按钮是
-    //   <div class="addFriendAction___S96sp" role="button" aria-label="加好友" __uepelementid="2"></div>
-    // 截图里底部浮层还有「返回森林 / 加好友」两个米黄按钮。故多策略定位 + 文本兜底 + touch 事件序列。
+    if (!webview) return NO;
+    // 【v8.7】合成 MouseEvent(isTrusted=false) 被支付宝 UE 元素(__uepelementid)忽略。
+    // 改发 touchstart/touchend+mouse 全序列；点击后 setTimeout 检查按钮是否消失作为成功判据。
     NSString *js =
     @"(function(){try{"
     @"if(window.__fjAutoAddClicked)return 'ALREADY';"
     @"function vis(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0;}"
     @"var b=null;"
-    @"b=document.querySelector('[role=\"button\"][aria-label=\"加好友\"]');"
+    @"b=document.querySelector('[class*=\"addFriendAction\"]');"
+    @"if(!b)b=document.querySelector('[role=\"button\"][aria-label=\"加好友\"]');"
     @"if(!b)b=document.querySelector('[aria-label=\"加好友\"]');"
-    @"if(!b)b=document.querySelector('[class*=\"addFriendAction\"]');"
     @"if(!b){var all=document.querySelectorAll('button,[role=button],div,span,a');"
     @"for(var i=0;i<all.length;i++){var e=all[i];if(!vis(e))continue;"
     @"var t=(e.textContent||'').trim();"
-    @"if(t==='加好友'||t==='加为好友'||t==='添加好友'||t==='添加'||"
+    @"if(t==='加好友'||t==='加为好友'||t==='添加好友'||"
     @"(e.getAttribute&&((e.getAttribute('aria-label')||'').indexOf('加好友')>=0))){b=e;break;}}}"
     @"if(!b)return 'NOTFOUND';"
+    @"if(!vis(b))return 'INVISIBLE';"
     @"window.__fjAutoAddClicked=true;"
     @"var r=b.getBoundingClientRect();var x=r.left+r.width/2,y=r.top+r.height/2;"
-    @"function mk(t){try{return new MouseEvent(t,{bubbles:true,cancelable:true,view:window,clientX:x,clientY:y});}catch(e){return null;}}"
-    @"['mousedown','mouseup','click'].forEach(function(t){var ev=mk(t);if(ev)try{b.dispatchEvent(ev);}catch(e){}});"
+    @"function mE(t){try{return new MouseEvent(t,{bubbles:true,cancelable:true,view:window,clientX:x,clientY:y});}catch(e){return null;}}"
+    @"function mT(t){try{var T=window.Touch,TE=window.TouchEvent;if(!T||!TE)return null;"
+    @"var tt=new T({identifier:1,target:b,clientX:x,clientY:y,pageX:x,pageY:y,screenX:x,screenY:y});"
+    @"var o={touches:[tt],targetTouches:[tt],changedTouches:[tt],bubbles:true,cancelable:true};"
+    @"if(t==='touchend'){o.touches=[];o.targetTouches=[];}"
+    @"return new TE(t,o);}catch(e){return null;}}"
+    @"function fire(t){var e=mT(t);if(!e)e=mE(t);if(e)try{b.dispatchEvent(e);}catch(er){}}"
+    @"fire('touchstart');fire('mousedown');fire('touchend');fire('mouseup');fire('click');"
     @"try{if(typeof b.click==='function')b.click();}catch(e){}"
-    @"return 'CLICKED tag='+b.tagName+' aria='+(b.getAttribute('aria-label')||'')+' cls='+(typeof b.className==='string'?b.className:'').slice(0,50);"
+    @"window.__fjAddResult='PENDING';"
+    @"setTimeout(function(){try{"
+    @"var still=document.querySelector('[class*=\"addFriendAction\"]');"
+    @"var body=document.body?document.body.innerText:'';"
+    @"var ok=(!still)||body.indexOf('已添加')>=0||body.indexOf('TA的森林')>=0||body.indexOf('发消息')>=0;"
+    @"window.__fjAddResult=ok?'SUCCESS':'FAIL';}catch(e){window.__fjAddResult='ERR';}},1200);"
+    @"return 'TAPPED tag='+b.tagName+' cls='+(typeof b.className==='string'?b.className:'').slice(0,40);"
     @"}catch(e){return 'ERR:'+e.message;}})()";
+    NSString *vjs =
+    @"(function(){try{"
+    @"var r=window.__fjAddResult||'NONE';"
+    @"var ck=window.__fjClicks||[];var real=false;"
+    @"for(var i=0;i<ck.length;i++){var c=ck[i];"
+    @"if(c.cls&&c.cls.indexOf('addFriendAction')>=0){real=true;break;}}"
+    @"if(r==='FAIL'||r==='ERR'||r==='NONE')window.__fjAutoAddClicked=false;"
+    @"return r+'|'+(real?'REALHIT':'NOHIT');"
+    @"}catch(e){return 'ERR';}})()";
     SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
     __block BOOL didClick = NO;
     ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, ^(id result, NSError *error) {
         @try {
             NSString *s = [result isKindOfClass:NSString.class] ? (NSString *)result : fjStringify(result);
             if (error) { fjRecord([NSString stringWithFormat:@"[自动加] JS错误: %@", error.localizedDescription]); return; }
-            if ([s hasPrefix:@"CLICKED"] || [s hasPrefix:@"ALREADY"]) {
+            if ([s hasPrefix:@"TAPPED"]) {
                 didClick = YES;
-                if (![sFJAutoAddDoneFor isEqualToString:uid]) {
-                    sFJAutoAddDoneFor = uid;
-                    fjRecord([NSString stringWithFormat:@"[自动加1] ✅ 已点森林『加好友』(%@)，等待进入资料页", s]);
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        fjToast(@"已点，正在打开对方页面…");
+                fjRecord([NSString stringWithFormat:@"[自动加1] 已发触摸序列(%@)，等验证", s]);
+                __weak id wv = webview;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    id w = wv ?: fjWebViewForBridge(sFJCurrentBridge);
+                    if (!w) return;
+                    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(w, evaluate, vjs, ^(id rr, NSError *ee) {
+                        @try {
+                            if (ee) return;
+                            NSString *vs = [rr isKindOfClass:NSString.class] ? (NSString *)rr : fjStringify(rr);
+                            if ([vs hasPrefix:@"SUCCESS"]) {
+                                if (![uid isEqualToString:sFJAutoAddDoneFor]) {
+                                    sFJAutoAddDoneFor = [uid copy];
+                                    fjRecord([NSString stringWithFormat:@"[自动加1] ✅ 加好友成功(%@)", vs]);
+                                    dispatch_async(dispatch_get_main_queue(), ^{ fjToast(@"好友已添加 ✅"); });
+                                }
+                            } else if (sFJAddTick % 4 == 0) {
+                                fjRecord([NSString stringWithFormat:@"[自动加1] 待确认(%@)", vs]);
+                            }
+                        } @catch (NSException *e) {}
                     });
-                }
-            } else if ([s isEqualToString:@"NOTFOUND"]) {
-                // 轮询中，静默等待（避免刷屏）；只在每 10 次记一条
+                });
+            } else if ([s hasPrefix:@"NOTFOUND"] || [s hasPrefix:@"INVISIBLE"]) {
                 if (sFJAddTick % 10 == 0) fjRecord(@"[自动加] 仍在等『加好友』按钮出现…");
-            } else {
+            } else if (![s hasPrefix:@"ALREADY"]) {
                 fjRecord([NSString stringWithFormat:@"[自动加] 结果: %@", s ?: @"空"]);
             }
         } @catch (NSException *e) {}
@@ -559,7 +594,6 @@ static void fjClickAddFriendH5(void) {
     NSString *js =
     @"(function(){try{"
     @"var href=location.href||'';"
-    @"if(href.indexOf('friendHome.html')>=0)return 'SKIP_FOREST';"
     @"if(window.__fjAdd2Url!==href){window.__fjAdd2Url=href;window.__fjAdd2Clicked=false;}"
     @"if(window.__fjAdd2Clicked)return 'ALREADY';"
     @"var all=document.querySelectorAll('button,[role=button],a,div,span');"
@@ -941,7 +975,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v8.6";
+    title.text = @"🎯 加好友·进森林 v8.7";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1303,7 +1337,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v8.6 已加载（修复误点自身提示 + H5兜底换页重置/跳过森林页）");
+        fjRecord(@"🚀 加好友插件 v8.7 已加载（touch序列模拟真点击 + 按钮消失判定成功）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1363,6 +1397,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v8.6 installed (fix self-toast false match + H5 per-page flag).");
+        NSLog(@"[FriendJump] v8.7 installed (touch+touch events, verify by button gone).");
     }
 }
