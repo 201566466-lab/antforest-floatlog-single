@@ -88,7 +88,7 @@ static NSInteger sFJRealTapCount = 0;              // 【v9.0】真实触摸注�
 // 【v9.3】注入瞬间 hook hitTest，强制让目标坐标命中网页内部(WKContentView)，绕开原生覆盖层
 static IMP sFJOrigWindowHitTest = NULL;
 static UIView *sFJForceHitView = nil;
-static CGPoint sFJForceHitPt = CGPointZero;
+static CGPoint sFJForceHitPt = {0, 0};
 static BOOL sFJForceHitOn = NO;
 static void fjStartAddTimer(NSString *uid);        // 【v8.1】持续轮询定时器
 static void fjStopAddTimer(void);
