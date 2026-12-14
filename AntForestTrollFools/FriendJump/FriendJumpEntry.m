@@ -63,7 +63,7 @@ static BOOL sFJTargetLocked = NO;          // 目标是否已锁定。锁定后�
 static NSString *sFJAutoAddDoneFor = nil;
 // 【v8.2】资料页底部原生「加好友」按钮已点（阶段2）
 static NSString *sFJNativeAddDoneFor = nil;
-static NSTimeInterval sFJStage1At = 0;      // 【v8.9】阶段1(进资料页)完成时刻，用于超时重试
+static NSTimeInterval sFJStage1At = 0;      // 【v9.0】阶段1(进资料页)完成时刻，用于超时重试
 // 【v8.1】自动加好友持续轮询：页面加载慢时，1.5/3/5s 三次早就过了，按钮还没渲染。
 //         改为锁定目标后每 1.2s 尝试一次，直到点上或超时，覆盖页面加载完成时刻。
 static dispatch_source_t sFJAddTimer = nil;
@@ -82,7 +82,9 @@ static void fjToast(NSString *text);               // 轻提示（定义在下�
 static id fjWebViewForBridge(id bridge);           // 【v7.0-probe】探测 JS 注入需要（定义在下方）
 static BOOL fjAutoAddFriend(id bridge);            // 【v8.1】自动加好友，返回是否点到（定义在下方）
 static BOOL fjClickNativeAddFriend(void);          // 【v8.2】点击资料页底部原生「加好友」按钮
-static void fjClickAddFriendH5(void);              // 【v8.9】H5 兜底点资料页「加好友」（定义在下方）
+static void fjClickAddFriendH5(void);              // H5 兜底点资料页「加好友」（定义在下方）
+static void fjRealTapAddFriend(id webview);        // 【v9.0】原生注入真实触摸(isTrusted=true)
+static NSInteger sFJRealTapCount = 0;              // 【v9.0】真实触摸注入次数上限
 static void fjStartAddTimer(NSString *uid);        // 【v8.1】持续轮询定时器
 static void fjStopAddTimer(void);
 static UIWindow *fjKeyWindow(void);                // 【v8.2】取前台 keyWindow（定义在下方）
@@ -301,7 +303,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v8.9] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
+    fjRecord(@"[v9.0] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -337,7 +339,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v8.9] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v9.0] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -351,20 +353,24 @@ static void fjStartAddTimer(NSString *uid) {
         if (![sFJAddTargetUid isEqualToString:sFJAutoAddDoneFor]) {
             fjAutoAddFriend(bridge);
         }
-        // 【v8.9】唯一成功信号 = 回包确认已是好友(isMyFriend=1)。阶段1「进资料页」绝不算成功！
+        // 【v9.0】唯一成功信号 = 回包确认已是好友(isMyFriend=1)。阶段1「进资料页」绝不算成功！
         if (sFJFriendFound && sFJPendingUserId.length && [sFJAddTargetUid isEqualToString:sFJPendingUserId]) {
             fjRecord(@"[自动加] 🎉 已确认成为好友，停止轮询");
             fjStopAddTimer();
             return;
         }
-        // 【阶段2 v8.9】阶段1点了森林页按钮(已进资料页)后，立即每轮点资料页『加好友』按钮。
+        // 【阶段2 v9.0】阶段1点了森林页按钮(已进资料页)后，立即每轮点资料页『加好友』按钮。
         // 原生按钮 + H5 两条路都试，直到成为好友。不再等 tick>=12。
         BOOL stage1Done = [sFJAddTargetUid length] && [sFJAddTargetUid isEqualToString:sFJAutoAddDoneFor];
         if (stage1Done) {
-            // 【v8.9】去掉10秒重置：不再重复进森林（那会造成"跳两次"且状态混乱）。
-            // 改为在资料页持续点加好友，直到回包确认 isMyFriend。
-            fjClickNativeAddFriend();   // 内部节流：每3轮点一次，无标题按钮也纳入候选
-            fjClickAddFriendH5();       // H5 兜底（touch 序列）
+            // 【v9.0】核心：合成事件被风控忽略，改用原生真实触摸(isTrusted=true)。
+            // 每2轮注入一次真实触摸，总上限15次，直到回包确认 isMyFriend。
+            if (sFJRealTapCount < 15 && sFJAddTick % 2 == 0) {
+                sFJRealTapCount++;
+                fjRealTapAddFriend(fjWebViewForBridge(bridge));
+            }
+            fjClickNativeAddFriend();   // 原生控件兜底
+            fjClickAddFriendH5();       // H5 合成兜底
         }
         sFJAddTick++;
         BOOL done = NO;  // 只有 sFJFriendFound 才算完成（见上）
@@ -444,7 +450,7 @@ static BOOL fjAutoAddFriend(id bridge) {
             if (error) { fjRecord([NSString stringWithFormat:@"[自动加] JS错误: %@", error.localizedDescription]); return; }
             if ([s hasPrefix:@"TAPPED"]) {
                 didClick = YES;
-                // v8.9: 点到森林页按钮 = 已进入资料页,绝不等于加好友成功。只标记阶段1完成。
+                // v9.0: 点到森林页按钮 = 已进入资料页,绝不等于加好友成功。只标记阶段1完成。
                 if (![uid isEqualToString:sFJAutoAddDoneFor]) {
                     sFJAutoAddDoneFor = [uid copy];
                     sFJStage1At = [NSDate date].timeIntervalSinceReferenceDate;
@@ -629,6 +635,91 @@ static void fjClickAddFriendH5(void) {
     });
 }
 
+// ============ 【v9.0】原生注入真实触摸 ============
+// 合成 DOM 事件 isTrusted=false 被支付宝 UE 风控忽略；真实 UITouch 通过 sendEvent 注入
+// 让 WebKit 转成 isTrusted=true 的触摸。坐标来自 H5 getBoundingClientRect。
+static void fjSetIvarObj(id obj, const char *name, id val) {
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    if (iv) object_setIvar(obj, iv, val);
+}
+static void fjSetIvarPoint(id obj, const char *name, CGPoint pt) {
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    if (iv) { CGPoint *p = (CGPoint *)((char *)(__bridge void *)obj + ivar_getOffset(iv)); *p = pt; }
+}
+static void fjSetIvarInt(id obj, const char *name, NSInteger v) {
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    if (iv) { NSInteger *p = (NSInteger *)((char *)(__bridge void *)obj + ivar_getOffset(iv)); *p = v; }
+}
+static void fjSetIvarDbl(id obj, const char *name, double v) {
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    if (iv) { double *p = (double *)((char *)(__bridge void *)obj + ivar_getOffset(iv)); *p = v; }
+}
+static UITouch *fjNewTouch(CGPoint winPt, UIView *hitView) {
+    UITouch *t = [[UITouch alloc] init];
+    fjSetIvarObj(t, "_view", hitView);
+    fjSetIvarObj(t, "_window", hitView.window);
+    fjSetIvarPoint(t, "_location", winPt);
+    fjSetIvarPoint(t, "_previousLocation", winPt);
+    fjSetIvarInt(t, "_phase", UITouchPhaseBegan);
+    fjSetIvarInt(t, "_tapCount", 1);
+    fjSetIvarDbl(t, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
+    fjSetIvarInt(t, "_type", 0); // UITouchTypeDirect
+    // 手势识别器/监听者置空，避免 WebKit 内部访问野指针
+    fjSetIvarObj(t, "_gestureRecognizers", [NSMutableSet set]);
+    fjSetIvarObj(t, "_mutationListeners", [NSMutableArray array]);
+    return t;
+}
+static void fjSendTouchEvent(UITouch *touch) {
+    UIEvent *ev = [[UIEvent alloc] init];
+    fjSetIvarInt(ev, "_type", 0); // UIEventTypeTouches
+    fjSetIvarObj(ev, "_allTouches", [NSSet setWithObject:touch]);
+    fjSetIvarDbl(ev, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
+    [[UIApplication sharedApplication] sendEvent:ev];
+}
+static void fjInjectRealTapAt(UIView *view, CGFloat x, CGFloat y) {
+    UIWindow *win = view.window;
+    if (!win) { fjRecord(@"[真实触摸] 无 window，跳过"); return; }
+    CGPoint winPt = [view convertPoint:CGPointMake(x, y) toView:nil];
+    UIView *hit = [win hitTest:winPt withEvent:nil] ?: view;
+    fjRecord([NSString stringWithFormat:@"[真实触摸] 注入 win=(%.0f,%.0f) hit=%@", winPt.x, winPt.y, NSStringFromClass(hit.class)]);
+    UITouch *touch = fjNewTouch(winPt, hit);
+    fjSendTouchEvent(touch); // began
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        @try {
+            fjSetIvarInt(touch, "_phase", UITouchPhaseEnded);
+            fjSetIvarPoint(touch, "_location", winPt);
+            fjSetIvarDbl(touch, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
+            fjSendTouchEvent(touch); // ended
+            fjRecord(@"[真实触摸] ended 已发");
+        } @catch (NSException *e) { fjRecord([NSString stringWithFormat:@"[真实触摸] ended异常: %@", e.reason]); }
+    });
+}
+static void fjRealTapAddFriend(id webview) {
+    if (!webview) return;
+    NSString *js =
+    @"(function(){try{"
+    @"var all=document.querySelectorAll('[class*=\"addFriendAction\"],[aria-label=\"加好友\"],[role=button]');"
+    @"for(var i=0;i<all.length;i++){var e=all[i];var r=e.getBoundingClientRect();"
+    @"if(r.width<=0||r.height<=0)continue;"
+    @"var al=e.getAttribute('aria-label')||'';var cn=(typeof e.className==='string')?e.className:'';"
+    @"if(al.indexOf('加好友')<0&&cn.indexOf('addFriendAction')<0)continue;"
+    @"return 'X|'+(r.left+r.width/2)+'|'+(r.top+r.height/2)+'|'+cn.slice(0,40);}"
+    @"return 'NO';}catch(er){return 'ERR:'+er.message;}})()";
+    SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, ^(id result, NSError *error) {
+        @try {
+            if (error) return;
+            NSString *str = [result isKindOfClass:NSString.class] ? (NSString *)result : fjStringify(result);
+            if (![str hasPrefix:@"X|"]) return;
+            NSArray *parts = [str componentsSeparatedByString:@"|"];
+            if (parts.count < 3) return;
+            CGFloat x = [parts[1] doubleValue], y = [parts[2] doubleValue];
+            fjRecord([NSString stringWithFormat:@"[真实触摸] 找到按钮 x=%.0f y=%.0f cls=%@", x, y, parts.count>3?parts[3]:@""]);
+            dispatch_async(dispatch_get_main_queue(), ^{ fjInjectRealTapAt((UIView *)webview, x, y); });
+        } @catch (NSException *e) { fjRecord([NSString stringWithFormat:@"[真实触摸] 异常: %@", e.reason]); }
+    });
+}
+
 // 【v8.4】收集所有前台窗口，资料页可能是独立 window/scene，只找 keyWindow 可能漏
 static NSArray<UIWindow *> *fjAllForegroundWindows(void) {
     NSMutableArray<UIWindow *> *arr = [NSMutableArray array];
@@ -670,7 +761,7 @@ static void fjTapTarget(UIView *target) {
 static BOOL fjClickNativeAddFriend(void) {
     NSString *uid = sFJAddTargetUid ?: @"";
     if (!uid.length) return NO;
-    // 【v8.9】去掉一次性去重，改节流：每3轮(约3.6s)点一次，直到 isMyFriend 确认，避免点早了就没机会
+    // 【v9.0】去掉一次性去重，改节流：每3轮(约3.6s)点一次，直到 isMyFriend 确认，避免点早了就没机会
     if (sFJAddTick % 3 != 0) return NO;
     NSArray<UIWindow *> *wins = fjAllForegroundWindows();
     if (!wins.count) return NO;
@@ -703,7 +794,7 @@ static BOOL fjClickNativeAddFriend(void) {
         }
         if (target) break;
     }
-    // 【v8.9核心】无标题兜底：资料页加好友常是图标按钮(文字=无)，之前一直漏掉。
+    // 【v9.0核心】无标题兜底：资料页加好友常是图标按钮(文字=无)，之前一直漏掉。
     // 取屏幕下半部、尺寸够大的可点击控件，排除导航栏(返回/关闭/更多/森林标题)。
     BOOL fallback = NO;
     if (!target) {
@@ -994,7 +1085,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v8.9";
+    title.text = @"🎯 加好友·进森林 v9.0";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1268,6 +1359,7 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
                     sFJAutoAddDoneFor = nil;
                     sFJNativeAddDoneFor = nil;
                     sFJStage1At = 0;
+                    sFJRealTapCount = 0;   // 【v9.0】新会话重置真实触摸计数
                     sFJProbeShareId = nil;
                     sFJProbeClickHookInstalled = NO;
                     if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
@@ -1357,7 +1449,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v8.9 已加载（持续点资料页加好友(含无标题图标按钮)+去掉会跳两次的重置）");
+        fjRecord(@"🚀 加好友插件 v9.0 已加载（原生真实触摸注入(isTrusted=true)，突破支付宝风控）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1417,6 +1509,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v8.9 installed (two-stage, verify by isMyFriend back-packet).");
+        NSLog(@"[FriendJump] v9.0 installed (two-stage, verify by isMyFriend back-packet).");
     }
 }
