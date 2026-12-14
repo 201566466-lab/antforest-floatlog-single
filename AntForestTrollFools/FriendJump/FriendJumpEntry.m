@@ -297,7 +297,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v8.5] 已锁定对方：①点森林加好友 ②资料页点加好友(宽匹配原生/H5)（面板可关）");
+    fjRecord(@"[v8.6] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -333,7 +333,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v8.5] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v8.6] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -415,7 +415,7 @@ static BOOL fjAutoAddFriend(id bridge) {
                     sFJAutoAddDoneFor = uid;
                     fjRecord([NSString stringWithFormat:@"[自动加1] ✅ 已点森林『加好友』(%@)，等待进入资料页", s]);
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        fjToast(@"进入好友资料页，准备点加好友");
+                        fjToast(@"已点，正在打开对方页面…");
                     });
                 }
             } else if ([s isEqualToString:@"NOTFOUND"]) {
@@ -471,7 +471,10 @@ static NSString *fjOwnTexts(UIView *v) {
 static void fjCollectCandidates(UIView *view, NSInteger depth, NSMutableArray<UIView *> *out,
                                 NSMutableArray<NSString *> *diag) {
     if (!view || depth > 24) return;
-    if (view.tag == FJButtonTag || view.tag == 942206) return; // 跳过本插件自己的 UI
+    if (view.tag == FJButtonTag || view.tag == 942206 || view.tag == 942208) return; // 跳过本插件自己的 UI
+    for (UIView *pv = view.superview; pv; pv = pv.superview) {
+        if (pv.tag == FJButtonTag || pv.tag == 942206 || pv.tag == 942208) return;
+    }
     if (view.hidden || view.alpha <= 0.01) return;
     BOOL isCtrl = [view isKindOfClass:[UIControl class]];
     BOOL isBtnTrait = (view.accessibilityTraits & UIAccessibilityTraitButton) != 0;
@@ -536,6 +539,13 @@ static void fjCollectLabels(UIView *view, NSInteger depth, NSMutableArray<NSStri
 static BOOL fjTextLooksLikeAddFriend(NSString *txt) {
     if (!txt.length) return NO;
     if ([txt rangeOfString:@"自动"].location != NSNotFound) return NO;
+    // 【v8.6】排除插件自身 toast/面板文案，避免误把提示当按钮
+    if ([txt rangeOfString:@"进入好友资料页"].location != NSNotFound ||
+        [txt rangeOfString:@"准备点"].location != NSNotFound ||
+        [txt rangeOfString:@"已点『"].location != NSNotFound ||
+        [txt rangeOfString:@"等对方通过"].location != NSNotFound ||
+        [txt rangeOfString:@"点绿色箭头"].location != NSNotFound ||
+        [txt rangeOfString:@"已发出好友申请"].location != NSNotFound) return NO;
     return ([txt rangeOfString:@"加好友"].location != NSNotFound ||
             [txt rangeOfString:@"加为好友"].location != NSNotFound ||
             [txt rangeOfString:@"添加好友"].location != NSNotFound);
@@ -548,6 +558,9 @@ static void fjClickAddFriendH5(void) {
     if (!webview) return;
     NSString *js =
     @"(function(){try{"
+    @"var href=location.href||'';"
+    @"if(href.indexOf('friendHome.html')>=0)return 'SKIP_FOREST';"
+    @"if(window.__fjAdd2Url!==href){window.__fjAdd2Url=href;window.__fjAdd2Clicked=false;}"
     @"if(window.__fjAdd2Clicked)return 'ALREADY';"
     @"var all=document.querySelectorAll('button,[role=button],a,div,span');"
     @"for(var i=0;i<all.length;i++){var e=all[i];var r=e.getBoundingClientRect();"
@@ -567,10 +580,15 @@ static void fjClickAddFriendH5(void) {
     ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, ^(id result, NSError *error) {
         @try {
             NSString *s = [result isKindOfClass:NSString.class] ? (NSString *)result : fjStringify(result);
+            static NSString *sFJLastH5Result = nil;
+            if (![s isEqualToString:sFJLastH5Result]) {
+                sFJLastH5Result = [s copy];
+                fjRecord([NSString stringWithFormat:@"[自动加2] H5兜底: %@", s]);
+            }
             if ([s hasPrefix:@"CLICKED2"] && ![sFJAddTargetUid isEqualToString:sFJNativeAddDoneFor]) {
                 sFJNativeAddDoneFor = sFJAddTargetUid;
                 fjRecord([NSString stringWithFormat:@"[自动加2] ✅ H5点了资料页『加好友』(%@)", s]);
-                dispatch_async(dispatch_get_main_queue(), ^{ fjToast(@"已点『加好友』，等对方通过"); });
+                dispatch_async(dispatch_get_main_queue(), ^{ fjToast(@"已发出好友申请，等对方通过"); });
             }
         } @catch (NSException *e) {}
     });
@@ -659,7 +677,7 @@ static BOOL fjClickNativeAddFriend(void) {
     fjRecord([NSString stringWithFormat:@"[自动加2] ✅ 已点资料页原生『加好友』(%@)，好友申请已发出", info]);
     fjTapTarget(target);
     dispatch_async(dispatch_get_main_queue(), ^{
-        fjToast(@"已点『加好友』，等对方通过");
+        fjToast(@"已发出好友申请，等对方通过");
         UINotificationFeedbackGenerator *n = [[UINotificationFeedbackGenerator alloc] init];
         [n notificationOccurred:UINotificationFeedbackTypeSuccess];
     });
@@ -923,7 +941,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v8.5";
+    title.text = @"🎯 加好友·进森林 v8.6";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1285,7 +1303,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v8.5 已加载（两段式自动加：宽匹配原生控件 + H5兜底 + 页面诊断）");
+        fjRecord(@"🚀 加好友插件 v8.6 已加载（修复误点自身提示 + H5兜底换页重置/跳过森林页）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1345,6 +1363,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v8.5 installed (two-stage auto-add: broad native match + H5 fallback + diag).");
+        NSLog(@"[FriendJump] v8.6 installed (fix self-toast false match + H5 per-page flag).");
     }
 }
