@@ -19,6 +19,8 @@ jobs:
         working-directory: AntForestTrollFools
         run: |
           echo "SDK: $(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "=== 强制清理 build，确保所有版本用当前源码重编 ==="
+          make clean
           make
           echo "=== 编译农场专版 (AF_FARM_ONLY) ==="
           make farm
@@ -26,6 +28,8 @@ jobs:
           make friend
           echo "=== 编译独立加好友插件（自包含，可与全能版共存） ==="
           make jump
+          echo "=== 校验 jump 产物的版本标识 ==="
+          strings build/AntForestFriendJump-v8.8.dylib | grep "v8.8 installed"
           echo "=== 产物 ==="
           ls -lh build/
 
