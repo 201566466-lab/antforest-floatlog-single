@@ -303,7 +303,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v9.0] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
+    fjRecord(@"[v9.1] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -339,7 +339,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v9.0] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v9.1] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -635,9 +635,23 @@ static void fjClickAddFriendH5(void) {
     });
 }
 
-// ============ 【v9.0】原生注入真实触摸 ============
-// 合成 DOM 事件 isTrusted=false 被支付宝 UE 风控忽略；真实 UITouch 通过 sendEvent 注入
-// 让 WebKit 转成 isTrusted=true 的触摸。坐标来自 H5 getBoundingClientRect。
+// ============ 【v9.1】原生注入真实触摸（isTrusted=true）============
+// v9.0 教训：sendEvent 分发被 hitTest 命中 UIView（网页被原生覆盖层挡住），触摸进不了 WebKit。
+// v9.1 修复：找到 WKWebView 内部的 WKContentView，构造真实 UITouch/UIEvent 直接投递到它的
+//           touchesBegan/touchesEnded，绕过 hitTest；再用 isTrusted 探针确认真伪。
+
+// 递归找 WKContentView —— WebKit 真正接收触摸的 view
+static UIView *fjFindWKContentView(UIView *v) {
+    if (!v) return nil;
+    NSString *cn = NSStringFromClass([v class]);
+    if ([cn containsString:@"WKContentView"]) return v;
+    for (UIView *sub in v.subviews) {
+        UIView *r = fjFindWKContentView(sub);
+        if (r) return r;
+    }
+    return nil;
+}
+
 static void fjSetIvarObj(id obj, const char *name, id val) {
     Ivar iv = class_getInstanceVariable([obj class], name);
     if (iv) object_setIvar(obj, iv, val);
@@ -654,65 +668,95 @@ static void fjSetIvarDbl(id obj, const char *name, double v) {
     Ivar iv = class_getInstanceVariable([obj class], name);
     if (iv) { double *p = (double *)((char *)(__bridge void *)obj + ivar_getOffset(iv)); *p = v; }
 }
+
 static UITouch *fjNewTouch(CGPoint winPt, UIView *hitView) {
     UITouch *t = [[UITouch alloc] init];
     fjSetIvarObj(t, "_view", hitView);
     fjSetIvarObj(t, "_window", hitView.window);
-    fjSetIvarPoint(t, "_location", winPt);
+    fjSetIvarPoint(t, "_location", winPt);          // iOS14+ UITouch._location = window 坐标
     fjSetIvarPoint(t, "_previousLocation", winPt);
     fjSetIvarInt(t, "_phase", UITouchPhaseBegan);
     fjSetIvarInt(t, "_tapCount", 1);
     fjSetIvarDbl(t, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
     fjSetIvarInt(t, "_type", 0); // UITouchTypeDirect
-    // 手势识别器/监听者置空，避免 WebKit 内部访问野指针
     fjSetIvarObj(t, "_gestureRecognizers", [NSMutableSet set]);
     fjSetIvarObj(t, "_mutationListeners", [NSMutableArray array]);
     return t;
 }
-static void fjSendTouchEvent(UITouch *touch) {
+
+static UIEvent *fjNewTouchEvent(UITouch *touch, UIView *target) {
     UIEvent *ev = [[UIEvent alloc] init];
-    fjSetIvarInt(ev, "_type", 0); // UIEventTypeTouches
-    fjSetIvarObj(ev, "_allTouches", [NSSet setWithObject:touch]);
+    fjSetIvarInt(ev, "_type", 0);                    // UIEventTypeTouches
+    NSSet *touches = [NSSet setWithObject:touch];
+    fjSetIvarObj(ev, "_allTouches", touches);
+    fjSetIvarObj(ev, "_touchesForView", @{target: touches});
+    if (target.window) fjSetIvarObj(ev, "_touchesForWindow", @{target.window: touches});
+    fjSetIvarObj(ev, "_window", target.window);
     fjSetIvarDbl(ev, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
-    [[UIApplication sharedApplication] sendEvent:ev];
+    return ev;
 }
-static void fjInjectRealTapAt(UIView *view, CGFloat x, CGFloat y) {
-    UIWindow *win = view.window;
+
+static void fjInjectRealTapAt(UIView *webview, CGFloat x, CGFloat y) {
+    UIWindow *win = webview.window;
     if (!win) { fjRecord(@"[真实触摸] 无 window，跳过"); return; }
-    CGPoint winPt = [view convertPoint:CGPointMake(x, y) toView:nil];
-    UIView *hit = [win hitTest:winPt withEvent:nil] ?: view;
-    fjRecord([NSString stringWithFormat:@"[真实触摸] 注入 win=(%.0f,%.0f) hit=%@", winPt.x, winPt.y, NSStringFromClass(hit.class)]);
-    UITouch *touch = fjNewTouch(winPt, hit);
-    fjSendTouchEvent(touch); // began
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // CSS 视口坐标 → window 坐标（device-width 视口下 CSS px == point）
+    CGPoint winPt = [webview convertPoint:CGPointMake(x, y) toView:nil];
+    UIView *hit = [win hitTest:winPt withEvent:nil];
+    UIView *content = fjFindWKContentView(webview) ?: webview;
+    fjRecord([NSString stringWithFormat:@"[真实触摸] win=(%.0f,%.0f) hit=%@ target=%@ wv=%@",
+              winPt.x, winPt.y, NSStringFromClass(hit.class), NSStringFromClass(content.class),
+              NSStringFromCGRect(webview.frame)]);
+
+    UITouch *touch = fjNewTouch(winPt, content);
+    UIEvent *ev = fjNewTouchEvent(touch, content);
+    // 主路径：直接投递给 WKContentView，绕过 hitTest 覆盖层
+    [content touchesBegan:[NSSet setWithObject:touch] withEvent:ev];
+    fjRecord(@"[真实触摸] began→target 已投");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         @try {
             fjSetIvarInt(touch, "_phase", UITouchPhaseEnded);
             fjSetIvarPoint(touch, "_location", winPt);
             fjSetIvarDbl(touch, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
-            fjSendTouchEvent(touch); // ended
-            fjRecord(@"[真实触摸] ended 已发");
+            UIEvent *ev2 = fjNewTouchEvent(touch, content);
+            [content touchesEnded:[NSSet setWithObject:touch] withEvent:ev2];
+            fjRecord(@"[真实触摸] ended→target 已投");
         } @catch (NSException *e) { fjRecord([NSString stringWithFormat:@"[真实触摸] ended异常: %@", e.reason]); }
     });
 }
+static NSString *sFJLastTrustProbe = nil;
 static void fjRealTapAddFriend(id webview) {
     if (!webview) return;
+    // 【v9.1】首次注入 isTrusted 探针：记录 addFriendAction 按钮上收到的真实事件是否 trusted。
+    // 返回格式：X|x|y|cls|probe   probe= 每轮变化的 trusted 计数，如 "T1-F3"
     NSString *js =
     @"(function(){try{"
+    @"if(!window.__fjTrustOn){window.__fjTrustOn=true;window.__fjTrustT=0;window.__fjTrustF=0;"
+    @"document.addEventListener('touchend',function(e){var t=e.target||{};var c=(typeof t.className==='string')?t.className:'';"
+    @"if(c.indexOf('addFriendAction')>=0||(t.getAttribute&&t.getAttribute('aria-label')==='加好友')){"
+    @"if(e.isTrusted)window.__fjTrustT++;else window.__fjTrustF++;}},true);}"
     @"var all=document.querySelectorAll('[class*=\"addFriendAction\"],[aria-label=\"加好友\"],[role=button]');"
     @"for(var i=0;i<all.length;i++){var e=all[i];var r=e.getBoundingClientRect();"
     @"if(r.width<=0||r.height<=0)continue;"
     @"var al=e.getAttribute('aria-label')||'';var cn=(typeof e.className==='string')?e.className:'';"
     @"if(al.indexOf('加好友')<0&&cn.indexOf('addFriendAction')<0)continue;"
-    @"return 'X|'+(r.left+r.width/2)+'|'+(r.top+r.height/2)+'|'+cn.slice(0,40);}"
-    @"return 'NO';}catch(er){return 'ERR:'+er.message;}})()";
+    @"var pr='T'+window.__fjTrustT+'-F'+window.__fjTrustF;"
+    @"return 'X|'+(r.left+r.width/2)+'|'+(r.top+r.height/2)+'|'+cn.slice(0,40)+'|'+pr;}"
+    @"return 'NO|T'+window.__fjTrustT+'-F'+window.__fjTrustF;}"
+    @"catch(er){return 'ERR:'+er.message;}})()";
     SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
     ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, ^(id result, NSError *error) {
         @try {
             if (error) return;
             NSString *str = [result isKindOfClass:NSString.class] ? (NSString *)result : fjStringify(result);
-            if (![str hasPrefix:@"X|"]) return;
             NSArray *parts = [str componentsSeparatedByString:@"|"];
-            if (parts.count < 3) return;
+            if (parts.count >= 5) {
+                NSString *probe = parts[4];
+                if (![probe isEqualToString:sFJLastTrustProbe]) {
+                    sFJLastTrustProbe = [probe copy];
+                    fjRecord([NSString stringWithFormat:@"[真实触摸] isTrusted探针 %@", probe]);
+                }
+            }
+            if (![str hasPrefix:@"X|"] || parts.count < 3) return;
             CGFloat x = [parts[1] doubleValue], y = [parts[2] doubleValue];
             fjRecord([NSString stringWithFormat:@"[真实触摸] 找到按钮 x=%.0f y=%.0f cls=%@", x, y, parts.count>3?parts[3]:@""]);
             dispatch_async(dispatch_get_main_queue(), ^{ fjInjectRealTapAt((UIView *)webview, x, y); });
@@ -1085,7 +1129,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v9.0";
+    title.text = @"🎯 加好友·进森林 v9.1";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1449,7 +1493,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v9.0 已加载（原生真实触摸注入(isTrusted=true)，突破支付宝风控）");
+        fjRecord(@"🚀 加好友插件 v9.1 已加载（真实触摸直投WKContentView + isTrusted探针）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1509,6 +1553,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v9.0 installed (two-stage, verify by isMyFriend back-packet).");
+        NSLog(@"[FriendJump] v9.1 installed (real touch -> WKContentView, isTrusted probe).");
     }
 }
