@@ -308,7 +308,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v9.3] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
+    fjRecord(@"[v9.4] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -344,7 +344,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v9.3] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v9.4] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -690,13 +690,69 @@ static UITouch *fjNewTouch(CGPoint winPt, UIView *hitView) {
     return t;
 }
 
-static void fjSendTouchEvent(UITouch *touch) {
-    // 【v9.2】走系统 sendEvent: 分发，让 UIKit 补全事件内部状态（不崩）。
+// 【v9.4】构造完整 UIEvent：补充 _touchesForView/_touchesForWindow/_window。
+// v9.2/v9.3 只设了 _allTouches，而 UIKit 的 UIWindow _sendTouchesForEvent: 依赖
+// event.touchesForView: / touchesForWindow: 这两个字典来把触摸分发给具体 view，
+// 缺了它们 sendEvent 什么都不会送进 WKContentView（isTrusted 探针 T0-F0 即证据）。
+static BOOL fjDidDumpEventIvars = NO;
+static void fjDumpTouchEventIvars(void) {
+    if (fjDidDumpEventIvars) return;
+    fjDidDumpEventIvars = YES;
+    NSMutableString *ms = [NSMutableString string];
+    unsigned int n = 0;
+    Ivar *ivs = class_copyIvarList([UIEvent class], &n);
+    [ms appendString:@"[真实触摸] UIEvent ivars:"];
+    for (unsigned int i = 0; i < n && ms.length < 1800; i++) {
+        const char *nm = ivar_getName(ivs[i]);
+        const char *tp = ivar_getTypeEncoding(ivs[i]);
+        [ms appendFormat:@" %s(%s)", nm ? nm : "?", tp ? tp : "?"];
+    }
+    free(ivs);
+    ivs = class_copyIvarList([UITouch class], &n);
+    [ms appendString:@" | UITouch ivars:"];
+    for (unsigned int i = 0; i < n && ms.length < 2600; i++) {
+        const char *nm = ivar_getName(ivs[i]);
+        const char *tp = ivar_getTypeEncoding(ivs[i]);
+        [ms appendFormat:@" %s(%s)", nm ? nm : "?", tp ? tp : "?"];
+    }
+    free(ivs);
+    fjRecord(ms);
+}
+
+static UIEvent *fjNewTouchEvent(UITouch *touch, UIView *view) {
     UIEvent *ev = [[UIEvent alloc] init];
+    NSSet *touches = [NSSet setWithObject:touch];
     fjSetIvarInt(ev, "_type", 0);                    // UIEventTypeTouches
-    fjSetIvarObj(ev, "_allTouches", [NSSet setWithObject:touch]);
+    fjSetIvarObj(ev, "_allTouches", touches);
+    if (view) {
+        fjSetIvarObj(ev, "_touchesForView", @{view: touches});
+        UIWindow *win = view.window;
+        if (win) {
+            fjSetIvarObj(ev, "_touchesForWindow", @{win: touches});
+            fjSetIvarObj(ev, "_window", win);
+        }
+    }
     fjSetIvarDbl(ev, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
+    return ev;
+}
+
+static void fjSendTouchEvent(UITouch *touch, UIView *view) {
+    UIEvent *ev = fjNewTouchEvent(touch, view);
     [[UIApplication sharedApplication] sendEvent:ev];
+}
+
+// 【v9.4】注入结束后主动读一次探针，不用等下一轮轮询
+static void fjReadTrustProbe(id webview, NSString *tag) {
+    if (!webview) return;
+    NSString *js = @"(function(){try{return 'T'+(window.__fjTrustT||0)+'-F'+(window.__fjTrustF||0);}catch(e){return 'ERR';}})()";
+    SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, ^(id result, NSError *error) {
+        @try {
+            if (error) return;
+            NSString *s = [result isKindOfClass:NSString.class] ? (NSString *)result : fjStringify(result);
+            if (s.length) fjRecord([NSString stringWithFormat:@"[真实触摸] %@探针 %@", tag, s]);
+        } @catch (NSException *e) {}
+    });
 }
 
 // 【v9.3】hook UIWindow 的 hitTest:withEvent: —— 注入期间让目标坐标强制命中 WKContentView。
@@ -734,14 +790,19 @@ static void fjInjectRealTapAt(UIView *webview, CGFloat cssX, CGFloat cssY) {
     sFJForceHitOn = YES;
 
     UITouch *touch = fjNewTouch(winPt, content);
-    fjSendTouchEvent(touch); // began
+    fjDumpTouchEventIvars();
+    fjSendTouchEvent(touch, content); // began
+    fjRecord(@"[真实触摸] began 已发");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         @try {
             fjSetIvarInt(touch, "_phase", UITouchPhaseEnded);
             fjSetIvarPoint(touch, "_location", winPt);
             fjSetIvarDbl(touch, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
-            fjSendTouchEvent(touch); // ended
+            fjSendTouchEvent(touch, content); // ended
             fjRecord(@"[真实触摸] ended 已发");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                fjReadTrustProbe(webview, @"ended后");
+            });
         } @catch (NSException *e) { fjRecord([NSString stringWithFormat:@"[真实触摸] ended异常: %@", e.reason]); }
         @finally { sFJForceHitOn = NO; sFJForceHitView = nil; }
     });
@@ -1152,7 +1213,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v9.3";
+    title.text = @"🎯 加好友·进森林 v9.4";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1516,7 +1577,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v9.3 已加载（hook hitTest强制命中网页+视口坐标+真实触摸·防闪退）");
+        fjRecord(@"🚀 加好友插件 v9.4 已加载（补全UIEvent分发字典+touchesForView/Window+isTrusted探针）");
 
         // 【v9.3】hook UIWindow 的 hitTest:withEvent: —— 仅注入瞬间强制命中网页，平时原样透传。
         // 这样 sendEvent 走系统完整事件链（不崩），又能绕开盖在网页上的原生覆盖层。
@@ -1580,6 +1641,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v9.3 installed (hitTest hook + viewport coord + real touch).");
+        NSLog(@"[FriendJump] v9.4 installed (complete UIEvent dispatch dicts + touchesForView/Window).");
     }
 }
