@@ -210,9 +210,28 @@ static BOOL fjProbeIsNoise(NSString *op) {
     return NO;
 }
 
-// 从 _doFlushMessageQueue 的 msg 里提取所有"非查询"JS→原生调用，去重记录（含完整参数）
+// 加好友相关关键词（用于抓包筛选）
+static NSArray<NSString *> *fjProbeFriendKeys(void) {
+    return @[@"addfriend", @"applyfriend", @"addcontact", @"friendapply", @"applyadd",
+             @"add_friend", @"friend_apply", @"addnewfriend", @"agreeadd", @"confirmadd",
+             @"antfriend", @"relation", @"contact", @"social"];
+}
+static BOOL fjProbeHasFriendKey(NSString *s) {
+    if (!s.length) return NO;
+    NSString *low = s.lowercaseString;
+    for (NSString *k in fjProbeFriendKeys()) if ([low containsString:k]) return YES;
+    return NO;
+}
+
+// 【v10.0-probe】抓包版：不是只记录"有 operationType 的非查询 op"，而是把每条 JS→原生调用都看一遍：
+// - 常规 op：保持原样记 [JS调用]（去重）
+// - 无 operationType 但数据含加好友关键词：记 [抓包][JSBridge]
+// - 原始消息含关键词：兜底记 [抓包][JSBridge-raw]
+static NSInteger sFJProbeHitCount = 0;
 static void fjProbeOutgoingMsg(id msg) {
     @try {
+        NSString *raw = fjStringify(msg);
+        BOOL rawHit = fjProbeHasFriendKey(raw);
         NSArray *arr = nil;
         if ([msg isKindOfClass:NSArray.class]) {
             arr = (NSArray *)msg;
@@ -222,12 +241,9 @@ static void fjProbeOutgoingMsg(id msg) {
             if ([o isKindOfClass:NSArray.class]) arr = (NSArray *)o;
         }
         if (!arr.count) {
-            // 兜底:字符串里直接找加好友关键词
-            NSString *s = fjStringify(msg);
-            if (([s rangeOfString:@"addFriend" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
-                ([s rangeOfString:@"applyFriend" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
-                ([s rangeOfString:@"addContact" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-                fjRecord([NSString stringWithFormat:@"[加好友原始] %@", s]);
+            if (rawHit && sFJProbeHitCount < 60) {
+                sFJProbeHitCount++;
+                fjRecord([NSString stringWithFormat:@"[抓包][JSBridge-raw] %@", raw]);
             }
             return;
         }
@@ -236,14 +252,24 @@ static void fjProbeOutgoingMsg(id msg) {
             if (![item isKindOfClass:NSDictionary.class]) continue;
             NSDictionary *d = (NSDictionary *)item;
             NSDictionary *data = [d objectForKey:@"data"];
-            if (![data isKindOfClass:NSDictionary.class]) continue;
-            NSString *op = [data objectForKey:@"operationType"];
-            if (![op isKindOfClass:NSString.class] || !op.length) continue;
-            if (fjProbeIsNoise(op)) continue;
-            if ([sFJProbeOps containsObject:op]) continue;  // 同一接口只记一次，避免刷屏
-            [sFJProbeOps addObject:op];
             NSString *handler = [d objectForKey:@"handlerName"] ?: @"?";
-            fjRecord([NSString stringWithFormat:@"[JS调用] handler=%@ op=%@ 参数=%@", handler, op, fjStringify(data)]);
+            NSString *op = [data isKindOfClass:NSDictionary.class] ? [data objectForKey:@"operationType"] : nil;
+            if (![op isKindOfClass:NSString.class]) op = @"";
+            if (op.length && fjProbeIsNoise(op)) continue;
+            NSString *dataStr = data ? fjStringify(data) : fjStringify(d);
+            BOOL hit = fjProbeHasFriendKey(dataStr);
+            if (op.length) {
+                if ([sFJProbeOps containsObject:op]) continue;  // 同一接口只记一次，避免刷屏
+                [sFJProbeOps addObject:op];
+                fjRecord([NSString stringWithFormat:@"[JS调用] handler=%@ op=%@ 参数=%@", handler, op, dataStr]);
+            } else if ((hit || rawHit) && sFJProbeHitCount < 60) {
+                NSString *dedup = [NSString stringWithFormat:@"%@|%@", handler, dataStr];
+                if (![sFJProbeOps containsObject:dedup]) {
+                    [sFJProbeOps addObject:dedup];
+                    sFJProbeHitCount++;
+                    fjRecord([NSString stringWithFormat:@"[抓包][JSBridge] handler=%@ data=%@", handler, dataStr]);
+                }
+            }
         }
     } @catch (NSException *e) {}
 }
@@ -301,17 +327,72 @@ static void fjProbeReadClicks(id bridge) {
     fjProbeEvalJS(bridge, js, @"点击记录");
 }
 
-// 新分享码会话开始探测：延迟安装 click hook + 抓 DOM，并在几个时间点读点击记录
+// 【v10.0-probe】H5 网络层抓包：hook XHR / fetch / AlipayJSBridge.call，把请求压到 window.__fjNetLogs。
+// 只记录、不改变行为（原函数照常调用）。
+static void fjProbeInstallNetHook(id bridge) {
+    id webview = fjWebViewForBridge(bridge);
+    if (!webview) return;
+    NSString *js =
+    @"(function(){try{"
+    @"if(window.__fjNetHook)return 'already';"
+    @"window.__fjNetHook=true;window.__fjNetLogs=[];"
+    @"var push=function(o){try{o.t=Date.now();window.__fjNetLogs.push(o);if(window.__fjNetLogs.length>80)window.__fjNetLogs.shift();}catch(e){}};"
+    @"var XO=XMLHttpRequest.prototype.open,XS=XMLHttpRequest.prototype.send;"
+    @"XMLHttpRequest.prototype.open=function(m,u){this.__fjM=m;this.__fjU=(''+u);return XO.apply(this,arguments);};"
+    @"XMLHttpRequest.prototype.send=function(b){try{push({k:'xhr',m:this.__fjM||'',u:(this.__fjU||'').slice(0,300),b:(''+(b||'')).slice(0,500)});}catch(e){};return XS.apply(this,arguments);};"
+    @"if(window.fetch){var F=window.fetch;window.fetch=function(u,o){try{push({k:'fetch',m:(o&&o.method)||'GET',u:(''+(typeof u==='string'?u:((u&&u.url)||''))).slice(0,300),b:(''+(o&&o.body)||'').slice(0,500)});}catch(e){};return F.apply(this,arguments);};}"
+    @"if(window.AlipayJSBridge&&window.AlipayJSBridge.call){var C=window.AlipayJSBridge.call;window.AlipayJSBridge.call=function(n,p){try{push({k:'bridge',n:(''+(n||'')).slice(0,60),p:(JSON.stringify(p||{})||'').slice(0,500)});}catch(e){};return C.apply(this,arguments);};}"
+    @"return 'installed';}catch(e){return 'ERR:'+e.message;}})()";
+    SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, nil);
+}
+
+static NSInteger sFJLastHookInstallAt = 0;
+static dispatch_source_t sFJNetLogTimer = nil;
+// 【v10.0-probe】轮询读取 H5 抓到的请求并写入日志（读取后清空，避免重复）
+static void fjStartNetLogTimer(void) {
+    if (sFJNetLogTimer) return;
+    sFJNetLogTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(sFJNetLogTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                              (uint64_t)(1.2 * NSEC_PER_SEC), (uint64_t)(0.2 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(sFJNetLogTimer, ^{
+        id webview = fjWebViewForBridge(sFJCurrentBridge);
+        if (!webview) return;
+        NSString *js = @"(function(){try{var a=window.__fjNetLogs||[];if(!a.length)return '';window.__fjNetLogs=[];return JSON.stringify(a);}catch(e){return '';}})()";
+        SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+        ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, ^(id result, NSError *error) {
+            @try {
+                if (error) return;
+                NSString *s = [result isKindOfClass:NSString.class] ? (NSString *)result : @"";
+                if (s.length < 3) return;
+                NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+                id arr = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+                if (![arr isKindOfClass:NSArray.class]) return;
+                for (id it in (NSArray *)arr) {
+                    if (![it isKindOfClass:NSDictionary.class]) continue;
+                    NSDictionary *o = (NSDictionary *)it;
+                    NSString *k = [o objectForKey:@"k"] ?: @"?";
+                    fjRecord([NSString stringWithFormat:@"[抓包][H5] k=%@ %@", k, fjStringify(o)]);
+                }
+            } @catch (NSException *e) {}
+        });
+    });
+    dispatch_resume(sFJNetLogTimer);
+}
+
+// 新分享码会话开始探测：延迟安装 click/net hook + 抓 DOM，并在几个时间点读点击记录
 static void fjProbeBegin(id bridge, NSString *shareId) {
     if (!bridge || !shareId.length) return;
     if ([shareId isEqualToString:sFJProbeShareId]) return; // 同一次扫码只探测一次
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v9.4] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
+    sFJProbeHitCount = 0;
+    fjRecord(@"[v10.0-probe] 已锁定对方：抓包模式（不自动点击、不注入触摸），请手动点『加好友』");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
+        fjProbeInstallNetHook(weakBridge);
     });
     // 多点几次读取，覆盖用户点加好友的时刻
     for (int i = 1; i <= 6; i++) {
@@ -319,12 +400,10 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
             fjProbeReadClicks(weakBridge);
         });
     }
-    // 【v8.1】自动加好友：改用持续轮询定时器，直到按钮渲染出来并点上为止。
-    // v8.0 固定在 1.5/3/5s 点三次——日志证明那会儿按钮还没加载(btns:[])，三次全浪费。
-    // 现在从锁定起每 1.2s 试一次，最长约 72s，覆盖页面慢加载 / 用户手动跳转后再加载的场景。
-    if (fjAutoAddEnabled()) {
-        fjStartAddTimer(sFJPendingUserId);
-    }
+    // 【v10.0-probe】抓包版：不启动自动加好友轮询（不点按钮、不注入触摸），完全让用户手动点一次。
+    // if (fjAutoAddEnabled()) {
+    //     fjStartAddTimer(sFJPendingUserId);
+    // }
 }
 
 #pragma mark - 【v8.1】自动加好友持续轮询定时器
@@ -337,6 +416,8 @@ static void fjStopAddTimer(void) {
 }
 
 static void fjStartAddTimer(NSString *uid) {
+    // 【v10.0-probe】抓包版：禁止自动点击/触摸注入，只做被动抓包；用户手动点『加好友』。
+    return;
     fjStopAddTimer();
     if (!uid.length || !fjAutoAddEnabled()) return;
     sFJAddTargetUid = [uid copy];
@@ -344,7 +425,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v9.4] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v10.0-probe] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -690,69 +771,13 @@ static UITouch *fjNewTouch(CGPoint winPt, UIView *hitView) {
     return t;
 }
 
-// 【v9.4】构造完整 UIEvent：补充 _touchesForView/_touchesForWindow/_window。
-// v9.2/v9.3 只设了 _allTouches，而 UIKit 的 UIWindow _sendTouchesForEvent: 依赖
-// event.touchesForView: / touchesForWindow: 这两个字典来把触摸分发给具体 view，
-// 缺了它们 sendEvent 什么都不会送进 WKContentView（isTrusted 探针 T0-F0 即证据）。
-static BOOL fjDidDumpEventIvars = NO;
-static void fjDumpTouchEventIvars(void) {
-    if (fjDidDumpEventIvars) return;
-    fjDidDumpEventIvars = YES;
-    NSMutableString *ms = [NSMutableString string];
-    unsigned int n = 0;
-    Ivar *ivs = class_copyIvarList([UIEvent class], &n);
-    [ms appendString:@"[真实触摸] UIEvent ivars:"];
-    for (unsigned int i = 0; i < n && ms.length < 1800; i++) {
-        const char *nm = ivar_getName(ivs[i]);
-        const char *tp = ivar_getTypeEncoding(ivs[i]);
-        [ms appendFormat:@" %s(%s)", nm ? nm : "?", tp ? tp : "?"];
-    }
-    free(ivs);
-    ivs = class_copyIvarList([UITouch class], &n);
-    [ms appendString:@" | UITouch ivars:"];
-    for (unsigned int i = 0; i < n && ms.length < 2600; i++) {
-        const char *nm = ivar_getName(ivs[i]);
-        const char *tp = ivar_getTypeEncoding(ivs[i]);
-        [ms appendFormat:@" %s(%s)", nm ? nm : "?", tp ? tp : "?"];
-    }
-    free(ivs);
-    fjRecord(ms);
-}
-
-static UIEvent *fjNewTouchEvent(UITouch *touch, UIView *view) {
+static void fjSendTouchEvent(UITouch *touch) {
+    // 【v9.2】走系统 sendEvent: 分发，让 UIKit 补全事件内部状态（不崩）。
     UIEvent *ev = [[UIEvent alloc] init];
-    NSSet *touches = [NSSet setWithObject:touch];
     fjSetIvarInt(ev, "_type", 0);                    // UIEventTypeTouches
-    fjSetIvarObj(ev, "_allTouches", touches);
-    if (view) {
-        fjSetIvarObj(ev, "_touchesForView", @{view: touches});
-        UIWindow *win = view.window;
-        if (win) {
-            fjSetIvarObj(ev, "_touchesForWindow", @{win: touches});
-            fjSetIvarObj(ev, "_window", win);
-        }
-    }
+    fjSetIvarObj(ev, "_allTouches", [NSSet setWithObject:touch]);
     fjSetIvarDbl(ev, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
-    return ev;
-}
-
-static void fjSendTouchEvent(UITouch *touch, UIView *view) {
-    UIEvent *ev = fjNewTouchEvent(touch, view);
     [[UIApplication sharedApplication] sendEvent:ev];
-}
-
-// 【v9.4】注入结束后主动读一次探针，不用等下一轮轮询
-static void fjReadTrustProbe(id webview, NSString *tag) {
-    if (!webview) return;
-    NSString *js = @"(function(){try{return 'T'+(window.__fjTrustT||0)+'-F'+(window.__fjTrustF||0);}catch(e){return 'ERR';}})()";
-    SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
-    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, ^(id result, NSError *error) {
-        @try {
-            if (error) return;
-            NSString *s = [result isKindOfClass:NSString.class] ? (NSString *)result : fjStringify(result);
-            if (s.length) fjRecord([NSString stringWithFormat:@"[真实触摸] %@探针 %@", tag, s]);
-        } @catch (NSException *e) {}
-    });
 }
 
 // 【v9.3】hook UIWindow 的 hitTest:withEvent: —— 注入期间让目标坐标强制命中 WKContentView。
@@ -790,19 +815,14 @@ static void fjInjectRealTapAt(UIView *webview, CGFloat cssX, CGFloat cssY) {
     sFJForceHitOn = YES;
 
     UITouch *touch = fjNewTouch(winPt, content);
-    fjDumpTouchEventIvars();
-    fjSendTouchEvent(touch, content); // began
-    fjRecord(@"[真实触摸] began 已发");
+    fjSendTouchEvent(touch); // began
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         @try {
             fjSetIvarInt(touch, "_phase", UITouchPhaseEnded);
             fjSetIvarPoint(touch, "_location", winPt);
             fjSetIvarDbl(touch, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
-            fjSendTouchEvent(touch, content); // ended
+            fjSendTouchEvent(touch); // ended
             fjRecord(@"[真实触摸] ended 已发");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                fjReadTrustProbe(webview, @"ended后");
-            });
         } @catch (NSException *e) { fjRecord([NSString stringWithFormat:@"[真实触摸] ended异常: %@", e.reason]); }
         @finally { sFJForceHitOn = NO; sFJForceHitView = nil; }
     });
@@ -1213,7 +1233,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v9.4";
+    title.text = @"🎯 加好友·抓包 v10.0-probe";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1534,6 +1554,40 @@ static id fjTransformResponseData(id self, SEL _cmd, id value) {
     return value;
 }
 
+#pragma mark - 【v10.0-probe】原生网络层抓包（NSURLSession）
+// 只读记录，不影响原请求：URL/body 里含加好友关键词时才记录，上限 50 条。
+static IMP sFJOrigDataTaskComp = NULL;
+static IMP sFJOrigDataTask = NULL;
+static NSInteger sFJNetLogCount = 0;
+
+static void fjLogNetRequest(NSURLRequest *req, NSString *tag) {
+    if (!req || sFJNetLogCount >= 50) return;
+    @try {
+        NSString *u = req.URL.absoluteString ?: @"";
+        NSString *m = req.HTTPMethod ?: @"GET";
+        NSData *b = req.HTTPBody;
+        NSString *bs = @"";
+        if (b.length) bs = [[NSString alloc] initWithData:b encoding:NSUTF8StringEncoding] ?: @"";
+        NSString *all = [NSString stringWithFormat:@"%@ %@ %@", m, u, bs];
+        if (!fjProbeHasFriendKey(all)) return;
+        sFJNetLogCount++;
+        fjRecord([NSString stringWithFormat:@"[抓包][网络] %@ %@ %@ body=%@", tag, m, u, bs]);
+    } @catch (NSException *e) {}
+}
+
+static id fjHookedDataTaskComp(id self, SEL _cmd, NSURLRequest *req,
+                               void (^cb)(NSData *, NSURLResponse *, NSError *)) {
+    fjLogNetRequest(req, @"session-cb");
+    if (!sFJOrigDataTaskComp) return nil;
+    return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))sFJOrigDataTaskComp)(self, _cmd, req, cb);
+}
+
+static id fjHookedDataTask(id self, SEL _cmd, NSURLRequest *req) {
+    fjLogNetRequest(req, @"session");
+    if (!sFJOrigDataTask) return nil;
+    return ((id (*)(id, SEL, NSURLRequest *))sFJOrigDataTask)(self, _cmd, req);
+}
+
 static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
     sFJCurrentBridge = self;
     @try {
@@ -1547,6 +1601,14 @@ static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
         if (sFJTargetLocked && sFJPendingShareId.length &&
             [urlStr containsString:@"friendHome.html"] && [urlStr containsString:@"fxyoushangjiao"]) {
             fjProbeBegin(self, sFJPendingShareId);
+        }
+        // 【v10.0-probe】节流重装 H5 抓包 hook（覆盖页面刷新/跳转后的新 document）
+        if (sFJTargetLocked && [urlStr containsString:@"friendHome.html"]) {
+            NSInteger now = (NSInteger)[[NSDate date] timeIntervalSince1970];
+            if (now != sFJLastHookInstallAt) {
+                sFJLastHookInstallAt = now;
+                fjProbeInstallNetHook(self);
+            }
         }
     } @catch (NSException *e) {}
     if (origFJFlush) origFJFlush(self, _cmd, msg, url);
@@ -1577,11 +1639,9 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v9.4 已加载（补全UIEvent分发字典+touchesForView/Window+isTrusted探针）");
+        fjRecord(@"🚀 加好友抓包版 v10.0-probe 已加载（被动抓包：JSBridge+H5网络+NSURLSession；不自动点击/不注入触摸）");
 
-        // 【v9.3】hook UIWindow 的 hitTest:withEvent: —— 仅注入瞬间强制命中网页，平时原样透传。
-        // 这样 sendEvent 走系统完整事件链（不崩），又能绕开盖在网页上的原生覆盖层。
-        fjHook([UIWindow class], @selector(hitTest:withEvent:), (IMP)fjHookedHitTest, &sFJOrigWindowHitTest);
+        // 【v10.0-probe】不再注入触摸，也不再 hook hitTest（v9.3 的那行安装已移除，源码保留备查）
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1597,6 +1657,11 @@ static void fjInstall(void) {
             fjHook(bridge, @selector(transformResponseData:), (IMP)fjTransformResponseData, (IMP *)&origFJTransform);
             fjHook(bridge, @selector(_doFlushMessageQueue:url:), (IMP)fjDoFlushMessageQueue, (IMP *)&origFJFlush);
         }
+
+        // 【v10.0-probe】原生网络层抓包（只读记录，不改行为）+ H5 抓包日志读取定时器
+        fjHook([NSURLSession class], @selector(dataTaskWithRequest:completionHandler:), (IMP)fjHookedDataTaskComp, &sFJOrigDataTaskComp);
+        fjHook([NSURLSession class], @selector(dataTaskWithRequest:), (IMP)fjHookedDataTask, &sFJOrigDataTask);
+        fjStartNetLogTimer();
 
         // App 激活时延迟挂按钮
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification * _Nonnull n) {
@@ -1641,6 +1706,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v9.4 installed (complete UIEvent dispatch dicts + touchesForView/Window).");
+        NSLog(@"[FriendJump] v10.0-probe installed (passive sniffer: jsbridge + h5 xhr/fetch + nsurlsession).");
     }
 }

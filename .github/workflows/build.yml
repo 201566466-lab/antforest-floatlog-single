@@ -29,7 +29,7 @@ jobs:
           echo "=== 编译独立加好友插件（自包含，可与全能版共存） ==="
           make jump
           echo "=== 校验 jump 产物的版本标识 ==="
-          strings build/AntForestFriendJump-v9.4.dylib | grep "v9.4 installed"
+          strings build/AntForestFriendJump-v10.0-probe.dylib | grep "v10.0-probe installed"
           echo "=== 产物 ==="
           ls -lh build/
 
