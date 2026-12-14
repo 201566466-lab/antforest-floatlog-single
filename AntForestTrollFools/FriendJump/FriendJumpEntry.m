@@ -85,6 +85,11 @@ static BOOL fjClickNativeAddFriend(void);          // 【v8.2】点击资料页�
 static void fjClickAddFriendH5(void);              // H5 兜底点资料页「加好友」（定义在下方）
 static void fjRealTapAddFriend(id webview);        // 【v9.0】原生注入真实触摸(isTrusted=true)
 static NSInteger sFJRealTapCount = 0;              // 【v9.0】真实触摸注入次数上限
+// 【v9.3】注入瞬间 hook hitTest，强制让目标坐标命中网页内部(WKContentView)，绕开原生覆盖层
+static IMP sFJOrigWindowHitTest = NULL;
+static UIView *sFJForceHitView = nil;
+static CGPoint sFJForceHitPt = CGPointZero;
+static BOOL sFJForceHitOn = NO;
 static void fjStartAddTimer(NSString *uid);        // 【v8.1】持续轮询定时器
 static void fjStopAddTimer(void);
 static UIWindow *fjKeyWindow(void);                // 【v8.2】取前台 keyWindow（定义在下方）
@@ -303,7 +308,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v9.2] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
+    fjRecord(@"[v9.3] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -339,7 +344,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v9.2] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v9.3] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -365,12 +370,12 @@ static void fjStartAddTimer(NSString *uid) {
         if (stage1Done) {
             // 【v9.0】核心：合成事件被风控忽略，改用原生真实触摸(isTrusted=true)。
             // 每2轮注入一次真实触摸，总上限15次，直到回包确认 isMyFriend。
-            if (sFJRealTapCount < 15 && sFJAddTick % 2 == 0) {
+            // 【v9.3】每轮都试真实触摸（上限提高到30），不再夹杂合成点击——
+            // 合成事件 isTrusted=false 会制造假 touchend 干扰探针和页面，v9.3 阶段2只走真实触摸。
+            if (sFJRealTapCount < 30) {
                 sFJRealTapCount++;
                 fjRealTapAddFriend(fjWebViewForBridge(bridge));
             }
-            fjClickNativeAddFriend();   // 原生控件兜底
-            fjClickAddFriendH5();       // H5 合成兜底
         }
         sFJAddTick++;
         BOOL done = NO;  // 只有 sFJFriendFound 才算完成（见上）
@@ -686,8 +691,7 @@ static UITouch *fjNewTouch(CGPoint winPt, UIView *hitView) {
 }
 
 static void fjSendTouchEvent(UITouch *touch) {
-    // 【v9.2】走系统 sendEvent: 分发，让 UIKit 补全事件内部状态。
-    // v9.1 直接对 WKContentView 调 touchesBegan: 会因私有 UIEvent 字段不全而崩溃（已证实）。
+    // 【v9.2】走系统 sendEvent: 分发，让 UIKit 补全事件内部状态（不崩）。
     UIEvent *ev = [[UIEvent alloc] init];
     fjSetIvarInt(ev, "_type", 0);                    // UIEventTypeTouches
     fjSetIvarObj(ev, "_allTouches", [NSSet setWithObject:touch]);
@@ -695,23 +699,43 @@ static void fjSendTouchEvent(UITouch *touch) {
     [[UIApplication sharedApplication] sendEvent:ev];
 }
 
-static void fjInjectRealTapAt(UIView *webview, CGFloat x, CGFloat y) {
+// 【v9.3】hook UIWindow 的 hitTest:withEvent: —— 注入期间让目标坐标强制命中 WKContentView。
+// 系统 sendEvent 仍走完整事件链（不崩），但 hitTest 被我们改成返回网页内部 view，
+// 从而绕开盖在网页上的原生 UIView 覆盖层（v9.2 的 inWeb=0 问题）。
+static UIView *fjHookedHitTest(id self, SEL _cmd, CGPoint pt, UIEvent *ev) {
+    if (sFJForceHitOn && sFJForceHitView) {
+        CGFloat dx = pt.x - sFJForceHitPt.x, dy = pt.y - sFJForceHitPt.y;
+        if (dx < 0) dx = -dx; if (dy < 0) dy = -dy;
+        if (dx <= 4 && dy <= 4) return sFJForceHitView;
+    }
+    if (sFJOrigWindowHitTest) {
+        return ((UIView *(*)(id, SEL, CGPoint, UIEvent *))sFJOrigWindowHitTest)(self, _cmd, pt, ev);
+    }
+    return nil;
+}
+
+static void fjInjectRealTapAt(UIView *webview, CGFloat cssX, CGFloat cssY) {
     UIWindow *win = webview.window;
     if (!win) { fjRecord(@"[真实触摸] 无 window，跳过"); return; }
-    // CSS 视口坐标 → window 坐标（device-width 视口下 CSS px == point）
-    CGPoint winPt = [webview convertPoint:CGPointMake(x, y) toView:nil];
-    UIView *hit = [win hitTest:winPt withEvent:nil] ?: webview;
-    // 【v9.2 安全闸】触摸的 view 用 hitTest 命中的真实控件，保证系统事件分发链完整、不崩溃。
-    // 只有当命中点在 webview 子树内才注入，命中外部覆盖层(如输入框)则跳过，避免误触/闪退。
-    BOOL inWeb = NO;
-    for (UIView *v = hit; v; v = v.superview) { if (v == webview) { inWeb = YES; break; } }
-    fjRecord([NSString stringWithFormat:@"[真实触摸] win=(%.0f,%.0f) hit=%@ inWeb=%d wv=%@",
-              winPt.x, winPt.y, NSStringFromClass(hit.class), inWeb, NSStringFromCGRect(webview.frame)]);
-    if (!inWeb) { fjRecord(@"[真实触摸] 命中网页外覆盖层，跳过注入"); return; }
+    UIView *content = fjFindWKContentView(webview) ?: webview;
+    // 【v9.3】坐标修正：webview 占满屏(frame=0,0,W,H)，CSS 视口坐标直接就是屏幕坐标。
+    // v9.2 用 convertPoint 把 x=198 算成 x=80（webview 被横向容器偏移 118），是错的。
+    // 交替尝试：偶数次用视口坐标(主)，奇数次用 convertPoint(备)，覆盖不同页面状态。
+    CGPoint vp = CGPointMake(cssX, cssY);
+    CGPoint cv = [webview convertPoint:vp toView:nil];
+    BOOL useVP = (sFJRealTapCount % 2 == 1);
+    CGPoint winPt = useVP ? vp : cv;
+    fjRecord([NSString stringWithFormat:@"[真实触摸] vp=(%.0f,%.0f) cv=(%.0f,%.0f) use=%@ target=%@",
+              vp.x, vp.y, cv.x, cv.y, useVP?@"VP":@"CV", NSStringFromClass(content.class)]);
 
-    UITouch *touch = fjNewTouch(winPt, hit);
+    // 开闸：注入期间 hitTest 强制命中网页
+    sFJForceHitView = content;
+    sFJForceHitPt = winPt;
+    sFJForceHitOn = YES;
+
+    UITouch *touch = fjNewTouch(winPt, content);
     fjSendTouchEvent(touch); // began
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         @try {
             fjSetIvarInt(touch, "_phase", UITouchPhaseEnded);
             fjSetIvarPoint(touch, "_location", winPt);
@@ -719,6 +743,7 @@ static void fjInjectRealTapAt(UIView *webview, CGFloat x, CGFloat y) {
             fjSendTouchEvent(touch); // ended
             fjRecord(@"[真实触摸] ended 已发");
         } @catch (NSException *e) { fjRecord([NSString stringWithFormat:@"[真实触摸] ended异常: %@", e.reason]); }
+        @finally { sFJForceHitOn = NO; sFJForceHitView = nil; }
     });
 }
 static NSString *sFJLastTrustProbe = nil;
@@ -1127,7 +1152,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v9.2";
+    title.text = @"🎯 加好友·进森林 v9.3";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1491,7 +1516,11 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v9.2 已加载（sendEvent安全分发+命中安全闸+isTrusted探针·防闪退）");
+        fjRecord(@"🚀 加好友插件 v9.3 已加载（hook hitTest强制命中网页+视口坐标+真实触摸·防闪退）");
+
+        // 【v9.3】hook UIWindow 的 hitTest:withEvent: —— 仅注入瞬间强制命中网页，平时原样透传。
+        // 这样 sendEvent 走系统完整事件链（不崩），又能绕开盖在网页上的原生覆盖层。
+        fjHook([UIWindow class], @selector(hitTest:withEvent:), (IMP)fjHookedHitTest, &sFJOrigWindowHitTest);
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1551,6 +1580,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v9.2 installed (safe sendEvent + hit-guard + isTrusted probe).");
+        NSLog(@"[FriendJump] v9.3 installed (hitTest hook + viewport coord + real touch).");
     }
 }
