@@ -303,7 +303,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v9.1] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
+    fjRecord(@"[v9.2] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -339,7 +339,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v9.1] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v9.2] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -635,10 +635,11 @@ static void fjClickAddFriendH5(void) {
     });
 }
 
-// ============ 【v9.1】原生注入真实触摸（isTrusted=true）============
-// v9.0 教训：sendEvent 分发被 hitTest 命中 UIView（网页被原生覆盖层挡住），触摸进不了 WebKit。
-// v9.1 修复：找到 WKWebView 内部的 WKContentView，构造真实 UITouch/UIEvent 直接投递到它的
-//           touchesBegan/touchesEnded，绕过 hitTest；再用 isTrusted 探针确认真伪。
+// ============ 【v9.2】原生注入真实触摸（isTrusted=true）============
+// v9.0：sendEvent 分发被 hitTest 命中 UIView（网页被原生覆盖层挡住），触摸进不了 WebKit。
+// v9.1：改直接对 WKContentView 调 touchesBegan: —— 私有 UIEvent 字段不全导致闪退（已证实）。
+// v9.2：回退系统 sendEvent: 安全分发（UIKit 补全事件状态，不崩），触摸 view 用 hitTest 命中的
+//       真实控件保证分发链完整；加"命中网页外覆盖层就跳过"安全闸；isTrusted 探针保留确诊。
 
 // 递归找 WKContentView —— WebKit 真正接收触摸的 view
 static UIView *fjFindWKContentView(UIView *v) {
@@ -684,16 +685,14 @@ static UITouch *fjNewTouch(CGPoint winPt, UIView *hitView) {
     return t;
 }
 
-static UIEvent *fjNewTouchEvent(UITouch *touch, UIView *target) {
+static void fjSendTouchEvent(UITouch *touch) {
+    // 【v9.2】走系统 sendEvent: 分发，让 UIKit 补全事件内部状态。
+    // v9.1 直接对 WKContentView 调 touchesBegan: 会因私有 UIEvent 字段不全而崩溃（已证实）。
     UIEvent *ev = [[UIEvent alloc] init];
     fjSetIvarInt(ev, "_type", 0);                    // UIEventTypeTouches
-    NSSet *touches = [NSSet setWithObject:touch];
-    fjSetIvarObj(ev, "_allTouches", touches);
-    fjSetIvarObj(ev, "_touchesForView", @{target: touches});
-    if (target.window) fjSetIvarObj(ev, "_touchesForWindow", @{target.window: touches});
-    fjSetIvarObj(ev, "_window", target.window);
+    fjSetIvarObj(ev, "_allTouches", [NSSet setWithObject:touch]);
     fjSetIvarDbl(ev, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
-    return ev;
+    [[UIApplication sharedApplication] sendEvent:ev];
 }
 
 static void fjInjectRealTapAt(UIView *webview, CGFloat x, CGFloat y) {
@@ -701,25 +700,24 @@ static void fjInjectRealTapAt(UIView *webview, CGFloat x, CGFloat y) {
     if (!win) { fjRecord(@"[真实触摸] 无 window，跳过"); return; }
     // CSS 视口坐标 → window 坐标（device-width 视口下 CSS px == point）
     CGPoint winPt = [webview convertPoint:CGPointMake(x, y) toView:nil];
-    UIView *hit = [win hitTest:winPt withEvent:nil];
-    UIView *content = fjFindWKContentView(webview) ?: webview;
-    fjRecord([NSString stringWithFormat:@"[真实触摸] win=(%.0f,%.0f) hit=%@ target=%@ wv=%@",
-              winPt.x, winPt.y, NSStringFromClass(hit.class), NSStringFromClass(content.class),
-              NSStringFromCGRect(webview.frame)]);
+    UIView *hit = [win hitTest:winPt withEvent:nil] ?: webview;
+    // 【v9.2 安全闸】触摸的 view 用 hitTest 命中的真实控件，保证系统事件分发链完整、不崩溃。
+    // 只有当命中点在 webview 子树内才注入，命中外部覆盖层(如输入框)则跳过，避免误触/闪退。
+    BOOL inWeb = NO;
+    for (UIView *v = hit; v; v = v.superview) { if (v == webview) { inWeb = YES; break; } }
+    fjRecord([NSString stringWithFormat:@"[真实触摸] win=(%.0f,%.0f) hit=%@ inWeb=%d wv=%@",
+              winPt.x, winPt.y, NSStringFromClass(hit.class), inWeb, NSStringFromCGRect(webview.frame)]);
+    if (!inWeb) { fjRecord(@"[真实触摸] 命中网页外覆盖层，跳过注入"); return; }
 
-    UITouch *touch = fjNewTouch(winPt, content);
-    UIEvent *ev = fjNewTouchEvent(touch, content);
-    // 主路径：直接投递给 WKContentView，绕过 hitTest 覆盖层
-    [content touchesBegan:[NSSet setWithObject:touch] withEvent:ev];
-    fjRecord(@"[真实触摸] began→target 已投");
+    UITouch *touch = fjNewTouch(winPt, hit);
+    fjSendTouchEvent(touch); // began
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         @try {
             fjSetIvarInt(touch, "_phase", UITouchPhaseEnded);
             fjSetIvarPoint(touch, "_location", winPt);
             fjSetIvarDbl(touch, "_timestamp", [[NSDate date] timeIntervalSinceReferenceDate]);
-            UIEvent *ev2 = fjNewTouchEvent(touch, content);
-            [content touchesEnded:[NSSet setWithObject:touch] withEvent:ev2];
-            fjRecord(@"[真实触摸] ended→target 已投");
+            fjSendTouchEvent(touch); // ended
+            fjRecord(@"[真实触摸] ended 已发");
         } @catch (NSException *e) { fjRecord([NSString stringWithFormat:@"[真实触摸] ended异常: %@", e.reason]); }
     });
 }
@@ -1129,7 +1127,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v9.1";
+    title.text = @"🎯 加好友·进森林 v9.2";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1493,7 +1491,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v9.1 已加载（真实触摸直投WKContentView + isTrusted探针）");
+        fjRecord(@"🚀 加好友插件 v9.2 已加载（sendEvent安全分发+命中安全闸+isTrusted探针·防闪退）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1553,6 +1551,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v9.1 installed (real touch -> WKContentView, isTrusted probe).");
+        NSLog(@"[FriendJump] v9.2 installed (safe sendEvent + hit-guard + isTrusted probe).");
     }
 }
