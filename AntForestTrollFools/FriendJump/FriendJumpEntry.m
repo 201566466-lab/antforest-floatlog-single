@@ -67,7 +67,7 @@ static NSString *sFJNativeAddDoneFor = nil;
 //         改为锁定目标后每 1.2s 尝试一次，直到点上或超时，覆盖页面加载完成时刻。
 static dispatch_source_t sFJAddTimer = nil;
 static NSInteger sFJAddTick = 0;
-static NSInteger const FJAddMaxTicks = 60;   // 60 × 1.2s ≈ 72s
+static NSInteger const FJAddMaxTicks = 120;  // 【v8.5】120 × 1.2s ≈ 144s（跳转/加载更从容）
 static NSString *sFJAddTargetUid = nil;
 
 // 【v7.0-probe】加好友探测：一次性取证，避免重复注入 JS 刷屏
@@ -297,7 +297,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v8.4] 已锁定对方：①点森林加好友 ②资料页点加好友(原生/H5)（面板可关）");
+    fjRecord(@"[v8.5] 已锁定对方：①点森林加好友 ②资料页点加好友(宽匹配原生/H5)（面板可关）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -333,7 +333,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v8.4] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v8.5] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -429,40 +429,140 @@ static BOOL fjAutoAddFriend(id bridge) {
     return didClick;
 }
 
-#pragma mark - 【v8.3】阶段2：点击好友资料页底部的「加好友」按钮（原生优先 + H5 兜底）
-// v8.2 失败原因：资料页特征写死找 UILabel("编辑备注/资金往来记录")，但支付宝资料页
-// 这些多半不是普通 UILabel，识别不到 → 门槛没过 → 根本没去点按钮。
-// v8.3：去掉脆弱的文字门槛。森林页是 H5（"加好友"是 webview 里的 div，不是原生 UIButton），
-//       所以一旦出现标题含"加好友"的原生 UIButton，基本可断定已到资料页 → 直接点。
-//       并把当前所有原生按钮标题打进日志，便于下次定位页面真实结构。
-static void fjCollectButtons(UIView *view, NSInteger depth, NSMutableArray<UIButton *> *out, NSMutableArray<NSString *> *titles) {
-    if (!view || depth > 20) return;
-    if (view.tag == FJButtonTag || view.tag == 942206) return; // 跳过本插件自己的 UI
-    if ([view isKindOfClass:[UIButton class]] && !view.hidden && view.alpha > 0.01) {
-        UIButton *b = (UIButton *)view;
-        NSString *t = b.currentTitle ?: @"";
-        if (t.length && titles && titles.count < 40) [titles addObject:t];
-        [out addObject:b];
+#pragma mark - 【v8.5】阶段2：点击好友资料页底部的「加好友」按钮（宽匹配 + 诊断）
+// v8.4 日志证据：[自动加2] 阶段2开始找『加好友』按钮，窗口数=1 原生按钮: (无标题按钮)
+//   → 页面上确实有控件，但都不是「带 currentTitle 的 UIButton」。支付宝资料页底部按钮
+//     可能是配置式 UIButton(UIButton.Configuration)、自定义 UIControl、带 UILabel 子视图的容器，
+//     甚至资料页本身是 H5。
+// v8.5：逐个视图提取"可见文字"来源（currentTitle / titleForState / attributedTitle /
+//       configuration.title / accessibilityLabel / 子 UILabel）统一匹配"加好友"；
+//       匹配到 UIControl 就 sendActions，否则尝试 accessibilityActivate；
+//       并把页面诊断（顶层VC、可见相关文字）随页面变化输出，便于下次精确校准。
+
+static BOOL fjTextLooksLikeAddFriend(NSString *txt);   // 【v8.5】定义在下方
+
+// 提取一个视图自身的可读文字（不含子视图递归）
+static NSString *fjOwnTexts(UIView *v) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if ([v isKindOfClass:[UIButton class]]) {
+        UIButton *b = (UIButton *)v;
+        NSString *t = b.currentTitle;
+        if (t.length) [parts addObject:t];
+        NSAttributedString *at = [b attributedTitleForState:UIControlStateNormal];
+        if (at.string.length) [parts addObject:at.string];
+        if (!t.length) {
+            NSString *t2 = [b titleForState:UIControlStateNormal];
+            if (t2.length) [parts addObject:t2];
+        }
+        if (@available(iOS 15.0, *)) {
+            if (b.configuration && b.configuration.title.length) [parts addObject:b.configuration.title];
+        }
     }
-    for (UIView *sub in view.subviews) fjCollectButtons(sub, depth + 1, out, titles);
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text;
+        if (t.length) [parts addObject:t];
+    }
+    if (v.accessibilityLabel.length) [parts addObject:v.accessibilityLabel];
+    if (v.accessibilityIdentifier.length) [parts addObject:v.accessibilityIdentifier];
+    return [parts componentsJoinedByString:@"/"];
 }
 
-// H5 兜底：资料页若是 render.alipay.com 的 H5，注入 JS 点文字为"加好友"的按钮。
-// 用独立标记 __fjAdd2Clicked，且严格匹配 textContent==="加好友"（森林那个 div 正文为空，不会误点）。
+// 递归收集所有"可能是按钮"的视图：UIControl 或 accessibilityTraits 含 button
+static void fjCollectCandidates(UIView *view, NSInteger depth, NSMutableArray<UIView *> *out,
+                                NSMutableArray<NSString *> *diag) {
+    if (!view || depth > 24) return;
+    if (view.tag == FJButtonTag || view.tag == 942206) return; // 跳过本插件自己的 UI
+    if (view.hidden || view.alpha <= 0.01) return;
+    BOOL isCtrl = [view isKindOfClass:[UIControl class]];
+    BOOL isBtnTrait = (view.accessibilityTraits & UIAccessibilityTraitButton) != 0;
+    // 【v8.5】即使不是 UIControl/无 button trait，只要自身文字就是"加好友"也纳入候选
+    if (!isCtrl && !isBtnTrait && fjTextLooksLikeAddFriend(fjOwnTexts(view))) isCtrl = YES;
+    if (isCtrl || isBtnTrait) {
+        NSString *txt = fjOwnTexts(view);
+        // 有些按钮文字在子 UILabel 里，补一层子视图文字（仅诊断与匹配用）
+        NSMutableArray<NSString *> *childTxt = [NSMutableArray array];
+        for (UIView *sub in view.subviews) {
+            if ([sub isKindOfClass:[UILabel class]]) {
+                NSString *st = ((UILabel *)sub).text;
+                if (st.length) [childTxt addObject:st];
+            }
+        }
+        NSString *allTxt = childTxt.count ? [txt stringByAppendingFormat:@"/%@", [childTxt componentsJoinedByString:@"/"]] : txt;
+        if (diag.count < 30) {
+            [diag addObject:[NSString stringWithFormat:@"%@<%@>", NSStringFromClass(view.class), allTxt.length ? allTxt : @"-"]];
+        }
+        [out addObject:view];
+        // 若容器命中，不再深入其子控件，避免把内部子元素当目标
+        if (allTxt.length) return;
+    }
+    for (UIView *sub in view.subviews) fjCollectCandidates(sub, depth + 1, out, diag);
+}
+
+// 顶层 view controller 类名（诊断）
+static NSString *fjTopVCName(UIWindow *w) {
+    UIViewController *vc = w.rootViewController;
+    for (int i = 0; i < 12 && vc; i++) {
+        if (vc.presentedViewController) vc = vc.presentedViewController;
+        else break;
+    }
+    // 向下找最顶上的 child
+    for (int i = 0; i < 12 && vc; i++) {
+        UIViewController *last = vc;
+        if ([vc isKindOfClass:[UINavigationController class]]) last = ((UINavigationController *)vc).topViewController;
+        else if ([vc isKindOfClass:[UITabBarController class]]) last = ((UITabBarController *)vc).selectedViewController;
+        else if (vc.childViewControllers.count) last = vc.childViewControllers.lastObject;
+        if (last == vc) break;
+        vc = last;
+    }
+    return vc ? NSStringFromClass(vc.class) : @"?";
+}
+
+// 收集所有可见 UILabel 文字（诊断，过滤出含 好友/加/备注/资料 的）
+static void fjCollectLabels(UIView *view, NSInteger depth, NSMutableArray<NSString *> *out) {
+    if (!view || depth > 24 || out.count >= 25) return;
+    if (view.tag == FJButtonTag || view.tag == 942206) return;
+    if (view.hidden || view.alpha <= 0.01) return;
+    if ([view isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)view).text;
+        if (t.length && t.length < 30 &&
+            ([t rangeOfString:@"好友"].location != NSNotFound || [t rangeOfString:@"加"].location != NSNotFound ||
+             [t rangeOfString:@"备注"].location != NSNotFound || [t rangeOfString:@"资料"].location != NSNotFound)) {
+            [out addObject:t];
+        }
+    }
+    for (UIView *sub in view.subviews) fjCollectLabels(sub, depth + 1, out);
+}
+
+static BOOL fjTextLooksLikeAddFriend(NSString *txt) {
+    if (!txt.length) return NO;
+    if ([txt rangeOfString:@"自动"].location != NSNotFound) return NO;
+    return ([txt rangeOfString:@"加好友"].location != NSNotFound ||
+            [txt rangeOfString:@"加为好友"].location != NSNotFound ||
+            [txt rangeOfString:@"添加好友"].location != NSNotFound);
+}
+
+// H5 兜底：资料页若是 H5，注入 JS 点 aria-label / 文字 含"加好友"的元素
+// 独立标记 __fjAdd2Clicked 去重；用内容匹配而非精确相等，覆盖 aria-label / 子 span / 带空格等情况。
 static void fjClickAddFriendH5(void) {
     id webview = fjWebViewForBridge(sFJCurrentBridge);
     if (!webview) return;
     NSString *js =
     @"(function(){try{"
     @"if(window.__fjAdd2Clicked)return 'ALREADY';"
-    @"var all=document.querySelectorAll('button,[role=button],div,span,a');"
+    @"var all=document.querySelectorAll('button,[role=button],a,div,span');"
     @"for(var i=0;i<all.length;i++){var e=all[i];var r=e.getBoundingClientRect();"
-    @"if(r.width<=0||r.height<=0)continue;var t=(e.textContent||'').trim();"
-    @"if(t==='加好友'||t==='加为好友'||t==='添加好友'){"
+    @"if(r.width<=0||r.height<=0)continue;"
+    @"var al=e.getAttribute('aria-label')||'';"
+    @"var t=(e.textContent||'').trim();"
+    @"if(t.length>12)t='';"
+    @"function hit(x){return x.indexOf('加好友')>=0||x.indexOf('加为好友')>=0||x.indexOf('添加好友')>=0;}"
+    @"if(!(hit(al)||hit(t)))continue;"
+    @"if((al+t).indexOf('自动')>=0)continue;"
     @"window.__fjAdd2Clicked=true;var x=r.left+r.width/2,y=r.top+r.height/2;"
     @"['mousedown','mouseup','click'].forEach(function(k){try{e.dispatchEvent(new MouseEvent(k,{bubbles:true,cancelable:true,view:window,clientX:x,clientY:y}));}catch(er){}});"
     @"try{if(typeof e.click==='function')e.click();}catch(er){}"
-    @"return 'CLICKED2 tag='+e.tagName;}}return 'NOTFOUND2';}catch(er){return 'ERR2:'+er.message;}})()";
+    @"return 'CLICKED2 tag='+e.tagName+' al='+al+' t='+t+' cls='+(e.className||'').slice(0,50);}"
+    @"return 'NOTFOUND2';}catch(er){return 'ERR2:'+er.message;}})()";
     SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
     ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, ^(id result, NSError *error) {
         @try {
@@ -481,7 +581,7 @@ static NSArray<UIWindow *> *fjAllForegroundWindows(void) {
     NSMutableArray<UIWindow *> *arr = [NSMutableArray array];
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-            if ([scene isKindOfClass:UIWindowScene.class] && scene.activationState == UISceneActivationStateForegroundActive) {
+            if ([scene isKindOfClass:[UIWindowScene.class]] && scene.activationState == UISceneActivationStateForegroundActive) {
                 for (UIWindow *w in ((UIWindowScene *)scene).windows) if (!w.hidden) [arr addObject:w];
             }
         }
@@ -493,42 +593,71 @@ static NSArray<UIWindow *> *fjAllForegroundWindows(void) {
     return arr;
 }
 
+static void fjTapTarget(UIView *target) {
+    if ([target isKindOfClass:[UIControl class]]) {
+        [(UIControl *)target sendActionsForControlEvents:UIControlEventTouchUpInside];
+        return;
+    }
+    // 非 UIControl：尝试无障碍激活（很多自定义按钮实现了它）
+    if ([target respondsToSelector:@selector(accessibilityActivate)]) {
+        [target accessibilityActivate];
+        return;
+    }
+    // 最后：向父链找 UIControl
+    UIView *p = target.superview;
+    for (int i = 0; i < 6 && p; i++) {
+        if ([p isKindOfClass:[UIControl class]]) {
+            [(UIControl *)p sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return;
+        }
+        p = p.superview;
+    }
+}
+
 static BOOL fjClickNativeAddFriend(void) {
     NSString *uid = sFJAddTargetUid ?: @"";
     if (!uid.length || [uid isEqualToString:sFJNativeAddDoneFor]) return NO;
     NSArray<UIWindow *> *wins = fjAllForegroundWindows();
     if (!wins.count) return NO;
-    NSMutableArray<UIButton *> *btns = [NSMutableArray array];
-    NSMutableArray<NSString *> *titles = [NSMutableArray array];
-    for (UIWindow *w in wins) fjCollectButtons(w, 0, btns, titles);
-    // 【v8.4】阶段2第一次真正开始跑时立刻打一行诊断，不用等轮询到第6次
-    static NSString *sFJStage2LoggedUid = nil;
-    if (![sFJStage2LoggedUid isEqualToString:uid]) {
-        sFJStage2LoggedUid = [uid copy];
-        fjRecord([NSString stringWithFormat:@"[自动加2] 阶段2开始找『加好友』按钮，窗口数=%lu 原生按钮: %@",
-                  (unsigned long)wins.count,
-                  titles.count ? [titles componentsJoinedByString:@" | "] : @"(无标题按钮)"]);
+    NSMutableArray<UIView *> *cands = [NSMutableArray array];
+    NSMutableArray<NSString *> *diag = [NSMutableArray array];
+    NSMutableArray<NSString *> *labels = [NSMutableArray array];
+    for (UIWindow *w in wins) {
+        fjCollectCandidates(w, 0, cands, diag);
+        fjCollectLabels(w, 0, labels);
     }
-    // 找标题含"加好友"的按钮（排除本插件"自动加好友"开关文案）
-    UIButton *target = nil;
-    for (UIButton *b in btns) {
-        NSString *t = b.currentTitle ?: @"";
-        NSString *al = b.accessibilityLabel ?: @"";
-        BOOL isAdd = ([t rangeOfString:@"加好友"].location != NSNotFound && [t rangeOfString:@"自动"].location == NSNotFound) ||
-                     ([al rangeOfString:@"加好友"].location != NSNotFound && [al rangeOfString:@"自动"].location == NSNotFound);
-        BOOL isOther = ([t rangeOfString:@"加为好友"].location != NSNotFound) || ([al rangeOfString:@"加为好友"].location != NSNotFound);
-        if (isAdd || isOther) { target = b; break; }
+    // 诊断签名：页面变化时才输出，不刷屏
+    static NSString *sFJLastDiagSig = nil;
+    NSMutableArray<NSString *> *topNames = [NSMutableArray array];
+    for (UIWindow *w in wins) [topNames addObject:fjTopVCName(w)];
+    NSString *sig = [NSString stringWithFormat:@"%@#%@#%@", [diag componentsJoinedByString:@","],
+                     [labels componentsJoinedByString:@","], [topNames componentsJoinedByString:@","]];
+    if (![sig isEqualToString:sFJLastDiagSig]) {
+        sFJLastDiagSig = [sig copy];
+        fjRecord([NSString stringWithFormat:@"[自动加2] 页面诊断 VC=%@ 控件=%@ 文字=%@",
+                  [topNames componentsJoinedByString:@" | "],
+                  diag.count ? [diag componentsJoinedByString:@" | "] : @"(无)",
+                  labels.count ? [labels componentsJoinedByString:@" / "] : @"(无)"]);
+    }
+    // 匹配含"加好友"的候选控件
+    UIView *target = nil;
+    for (UIView *v in cands) {
+        if (fjTextLooksLikeAddFriend(fjOwnTexts(v))) { target = v; break; }
+        // 再看子 UILabel
+        for (UIView *sub in v.subviews) {
+            if ([sub isKindOfClass:[UILabel class]] && fjTextLooksLikeAddFriend(((UILabel *)sub).text)) { target = v; break; }
+        }
+        if (target) break;
     }
     if (!target) {
-        // 原生按钮里没有 → 资料页可能是 H5，走 H5 兜底
-        if (sFJAddTick % 3 == 0) fjRecord(@"[自动加2] 原生无加好友按钮，尝试 H5 兜底");
+        if (sFJAddTick % 3 == 0) fjRecord(@"[自动加2] 原生无加好友控件，尝试 H5 兜底");
         fjClickAddFriendH5();
         return NO;
     }
     sFJNativeAddDoneFor = uid;
-    NSString *info = [NSString stringWithFormat:@"title=%@ al=%@", target.currentTitle ?: @"", target.accessibilityLabel ?: @""];
+    NSString *info = [NSString stringWithFormat:@"%@<%@> text=%@", NSStringFromClass(target.class), NSStringFromCGRect(target.frame), fjOwnTexts(target)];
     fjRecord([NSString stringWithFormat:@"[自动加2] ✅ 已点资料页原生『加好友』(%@)，好友申请已发出", info]);
-    [target sendActionsForControlEvents:UIControlEventTouchUpInside];
+    fjTapTarget(target);
     dispatch_async(dispatch_get_main_queue(), ^{
         fjToast(@"已点『加好友』，等对方通过");
         UINotificationFeedbackGenerator *n = [[UINotificationFeedbackGenerator alloc] init];
@@ -794,7 +923,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v8.4";
+    title.text = @"🎯 加好友·进森林 v8.5";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1156,7 +1285,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v8.4 已加载（两段式自动加：修复阶段2轮询被提前停掉 + 跨窗口找按钮）");
+        fjRecord(@"🚀 加好友插件 v8.5 已加载（两段式自动加：宽匹配原生控件 + H5兜底 + 页面诊断）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1216,6 +1345,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v8.4 installed (two-stage auto-add: fix stage2 timer + multi-window).");
+        NSLog(@"[FriendJump] v8.5 installed (two-stage auto-add: broad native match + H5 fallback + diag).");
     }
 }
