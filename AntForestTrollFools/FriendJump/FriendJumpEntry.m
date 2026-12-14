@@ -63,7 +63,7 @@ static BOOL sFJTargetLocked = NO;          // 目标是否已锁定。锁定后�
 static NSString *sFJAutoAddDoneFor = nil;
 // 【v8.2】资料页底部原生「加好友」按钮已点（阶段2）
 static NSString *sFJNativeAddDoneFor = nil;
-static NSTimeInterval sFJStage1At = 0;      // 【v8.8】阶段1(进资料页)完成时刻，用于超时重试
+static NSTimeInterval sFJStage1At = 0;      // 【v8.9】阶段1(进资料页)完成时刻，用于超时重试
 // 【v8.1】自动加好友持续轮询：页面加载慢时，1.5/3/5s 三次早就过了，按钮还没渲染。
 //         改为锁定目标后每 1.2s 尝试一次，直到点上或超时，覆盖页面加载完成时刻。
 static dispatch_source_t sFJAddTimer = nil;
@@ -82,7 +82,7 @@ static void fjToast(NSString *text);               // 轻提示（定义在下�
 static id fjWebViewForBridge(id bridge);           // 【v7.0-probe】探测 JS 注入需要（定义在下方）
 static BOOL fjAutoAddFriend(id bridge);            // 【v8.1】自动加好友，返回是否点到（定义在下方）
 static BOOL fjClickNativeAddFriend(void);          // 【v8.2】点击资料页底部原生「加好友」按钮
-static void fjClickAddFriendH5(void);              // 【v8.8】H5 兜底点资料页「加好友」（定义在下方）
+static void fjClickAddFriendH5(void);              // 【v8.9】H5 兜底点资料页「加好友」（定义在下方）
 static void fjStartAddTimer(NSString *uid);        // 【v8.1】持续轮询定时器
 static void fjStopAddTimer(void);
 static UIWindow *fjKeyWindow(void);                // 【v8.2】取前台 keyWindow（定义在下方）
@@ -301,7 +301,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v8.8] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
+    fjRecord(@"[v8.9] 已锁定对方：①点森林加好友 ②资料页点加好友(已排除插件自身提示)（面板可关）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -337,7 +337,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v8.8] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v8.9] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -351,27 +351,20 @@ static void fjStartAddTimer(NSString *uid) {
         if (![sFJAddTargetUid isEqualToString:sFJAutoAddDoneFor]) {
             fjAutoAddFriend(bridge);
         }
-        // 【v8.8】唯一成功信号 = 回包确认已是好友(isMyFriend=1)。阶段1「进资料页」绝不算成功！
+        // 【v8.9】唯一成功信号 = 回包确认已是好友(isMyFriend=1)。阶段1「进资料页」绝不算成功！
         if (sFJFriendFound && sFJPendingUserId.length && [sFJAddTargetUid isEqualToString:sFJPendingUserId]) {
             fjRecord(@"[自动加] 🎉 已确认成为好友，停止轮询");
             fjStopAddTimer();
             return;
         }
-        // 【阶段2 v8.8】阶段1点了森林页按钮(已进资料页)后，立即每轮点资料页『加好友』按钮。
+        // 【阶段2 v8.9】阶段1点了森林页按钮(已进资料页)后，立即每轮点资料页『加好友』按钮。
         // 原生按钮 + H5 两条路都试，直到成为好友。不再等 tick>=12。
         BOOL stage1Done = [sFJAddTargetUid length] && [sFJAddTargetUid isEqualToString:sFJAutoAddDoneFor];
         if (stage1Done) {
-            // 若进资料页已超10s还没成功，重置两阶段标记，回去重新点森林按钮/重新进资料页
-            if (sFJStage1At > 0 && [NSDate date].timeIntervalSinceReferenceDate - sFJStage1At > 10) {
-                fjRecord(@"[自动加2] ↻ 资料页10s未成功，重置两阶段重试");
-                sFJAutoAddDoneFor = nil;
-                sFJNativeAddDoneFor = nil;
-                sFJStage1At = 0;
-                fjAutoAddFriend(bridge);
-            } else {
-                fjClickNativeAddFriend();   // 内部已按 sFJNativeAddDoneFor 去重
-                fjClickAddFriendH5();       // H5 兜底（touch 序列，内部按 URL 去重）
-            }
+            // 【v8.9】去掉10秒重置：不再重复进森林（那会造成"跳两次"且状态混乱）。
+            // 改为在资料页持续点加好友，直到回包确认 isMyFriend。
+            fjClickNativeAddFriend();   // 内部节流：每3轮点一次，无标题按钮也纳入候选
+            fjClickAddFriendH5();       // H5 兜底（touch 序列）
         }
         sFJAddTick++;
         BOOL done = NO;  // 只有 sFJFriendFound 才算完成（见上）
@@ -451,7 +444,7 @@ static BOOL fjAutoAddFriend(id bridge) {
             if (error) { fjRecord([NSString stringWithFormat:@"[自动加] JS错误: %@", error.localizedDescription]); return; }
             if ([s hasPrefix:@"TAPPED"]) {
                 didClick = YES;
-                // v8.8: 点到森林页按钮 = 已进入资料页,绝不等于加好友成功。只标记阶段1完成。
+                // v8.9: 点到森林页按钮 = 已进入资料页,绝不等于加好友成功。只标记阶段1完成。
                 if (![uid isEqualToString:sFJAutoAddDoneFor]) {
                     sFJAutoAddDoneFor = [uid copy];
                     sFJStage1At = [NSDate date].timeIntervalSinceReferenceDate;
@@ -676,7 +669,9 @@ static void fjTapTarget(UIView *target) {
 
 static BOOL fjClickNativeAddFriend(void) {
     NSString *uid = sFJAddTargetUid ?: @"";
-    if (!uid.length || [uid isEqualToString:sFJNativeAddDoneFor]) return NO;
+    if (!uid.length) return NO;
+    // 【v8.9】去掉一次性去重，改节流：每3轮(约3.6s)点一次，直到 isMyFriend 确认，避免点早了就没机会
+    if (sFJAddTick % 3 != 0) return NO;
     NSArray<UIWindow *> *wins = fjAllForegroundWindows();
     if (!wins.count) return NO;
     NSMutableArray<UIView *> *cands = [NSMutableArray array];
@@ -703,20 +698,36 @@ static BOOL fjClickNativeAddFriend(void) {
     UIView *target = nil;
     for (UIView *v in cands) {
         if (fjTextLooksLikeAddFriend(fjOwnTexts(v))) { target = v; break; }
-        // 再看子 UILabel
         for (UIView *sub in v.subviews) {
             if ([sub isKindOfClass:[UILabel class]] && fjTextLooksLikeAddFriend(((UILabel *)sub).text)) { target = v; break; }
         }
         if (target) break;
     }
+    // 【v8.9核心】无标题兜底：资料页加好友常是图标按钮(文字=无)，之前一直漏掉。
+    // 取屏幕下半部、尺寸够大的可点击控件，排除导航栏(返回/关闭/更多/森林标题)。
+    BOOL fallback = NO;
     if (!target) {
-        if (sFJAddTick % 3 == 0) fjRecord(@"[自动加2] 原生无加好友控件，尝试 H5 兜底");
+        CGFloat sh = [UIScreen mainScreen].bounds.size.height;
+        for (UIView *v in cands) {
+            CGRect f = [v convertRect:v.bounds toView:nil];
+            if (f.origin.y < sh * 0.35) continue;
+            if (f.size.width < 40 || f.size.height < 20) continue;
+            NSString *t = fjOwnTexts(v);
+            if ([t rangeOfString:@"返回"].location != NSNotFound ||
+                [t rangeOfString:@"关闭"].location != NSNotFound ||
+                [t rangeOfString:@"更多"].location != NSNotFound ||
+                [t rangeOfString:@"森林"].location != NSNotFound) continue;
+            target = v; fallback = YES; break;
+        }
+    }
+    if (!target) {
+        fjRecord(@"[自动加2] 无可用按钮，转 H5 兜底");
         fjClickAddFriendH5();
         return NO;
     }
     sFJNativeAddDoneFor = uid;
-    NSString *info = [NSString stringWithFormat:@"%@<%@> text=%@", NSStringFromClass(target.class), NSStringFromCGRect(target.frame), fjOwnTexts(target)];
-    fjRecord([NSString stringWithFormat:@"[自动加2] ✅ 已点资料页原生『加好友』(%@)，好友申请已发出", info]);
+    NSString *info = [NSString stringWithFormat:@"%@<%@> text=%@%@", NSStringFromClass(target.class), NSStringFromCGRect(target.frame), fjOwnTexts(target), fallback ? @" [无标题兜底]" : @""];
+    fjRecord([NSString stringWithFormat:@"[自动加2] ✅ 已点资料页按钮(%@)，等回包确认", info]);
     fjTapTarget(target);
     dispatch_async(dispatch_get_main_queue(), ^{
         fjToast(@"已发出好友申请，等对方通过");
@@ -983,7 +994,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v8.8";
+    title.text = @"🎯 加好友·进森林 v8.9";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1346,7 +1357,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v8.8 已加载（两段式：进资料页后持续点资料页加好友，回包确认成功）");
+        fjRecord(@"🚀 加好友插件 v8.9 已加载（持续点资料页加好友(含无标题图标按钮)+去掉会跳两次的重置）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1406,6 +1417,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v8.8 installed (two-stage, verify by isMyFriend back-packet).");
+        NSLog(@"[FriendJump] v8.9 installed (two-stage, verify by isMyFriend back-packet).");
     }
 }
