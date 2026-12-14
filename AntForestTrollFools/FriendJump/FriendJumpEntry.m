@@ -297,7 +297,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     sFJProbeShareId = shareId;
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
-    fjRecord(@"[v8.3] 已锁定对方：①点森林加好友 ②资料页点加好友(原生/H5)（面板可关）");
+    fjRecord(@"[v8.4] 已锁定对方：①点森林加好友 ②资料页点加好友(原生/H5)（面板可关）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -329,8 +329,13 @@ static void fjStartAddTimer(NSString *uid) {
     fjStopAddTimer();
     if (!uid.length || !fjAutoAddEnabled()) return;
     sFJAddTargetUid = [uid copy];
-    // 同一目标已点过，不再轮询
-    if ([uid isEqualToString:sFJAutoAddDoneFor]) return;
+    // 【v8.4 修复】v8.3 这里判断「阶段1点过就不启动」，导致阶段1成功后只要有人再调一次
+    // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
+    // 现在只有「阶段1+阶段2都完成」才不启动。
+    if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
+    fjRecord([NSString stringWithFormat:@"[v8.4] 轮询启动：阶段1=%@ 阶段2=%@",
+              [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
+              [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(sFJAddTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                               (uint64_t)(1.2 * NSEC_PER_SEC), (uint64_t)(0.2 * NSEC_PER_SEC));
@@ -471,17 +476,38 @@ static void fjClickAddFriendH5(void) {
     });
 }
 
+// 【v8.4】收集所有前台窗口，资料页可能是独立 window/scene，只找 keyWindow 可能漏
+static NSArray<UIWindow *> *fjAllForegroundWindows(void) {
+    NSMutableArray<UIWindow *> *arr = [NSMutableArray array];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if ([scene isKindOfClass:UIWindowScene.class] && scene.activationState == UISceneActivationStateForegroundActive) {
+                for (UIWindow *w in ((UIWindowScene *)scene).windows) if (!w.hidden) [arr addObject:w];
+            }
+        }
+    }
+    if (arr.count == 0) {
+        UIWindow *kw = fjKeyWindow();
+        if (kw) [arr addObject:kw];
+    }
+    return arr;
+}
+
 static BOOL fjClickNativeAddFriend(void) {
     NSString *uid = sFJAddTargetUid ?: @"";
     if (!uid.length || [uid isEqualToString:sFJNativeAddDoneFor]) return NO;
-    UIWindow *win = fjKeyWindow();
-    if (!win) return NO;
+    NSArray<UIWindow *> *wins = fjAllForegroundWindows();
+    if (!wins.count) return NO;
     NSMutableArray<UIButton *> *btns = [NSMutableArray array];
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
-    fjCollectButtons(win, 0, btns, titles);
-    // 诊断：每 6 次轮询打一次当前页面所有原生按钮标题，便于看清资料页结构
-    if (sFJAddTick % 6 == 0) {
-        fjRecord([NSString stringWithFormat:@"[自动加2] 当前原生按钮: %@", [titles componentsJoinedByString:@" | "]]);
+    for (UIWindow *w in wins) fjCollectButtons(w, 0, btns, titles);
+    // 【v8.4】阶段2第一次真正开始跑时立刻打一行诊断，不用等轮询到第6次
+    static NSString *sFJStage2LoggedUid = nil;
+    if (![sFJStage2LoggedUid isEqualToString:uid]) {
+        sFJStage2LoggedUid = [uid copy];
+        fjRecord([NSString stringWithFormat:@"[自动加2] 阶段2开始找『加好友』按钮，窗口数=%lu 原生按钮: %@",
+                  (unsigned long)wins.count,
+                  titles.count ? [titles componentsJoinedByString:@" | "] : @"(无标题按钮)"]);
     }
     // 找标题含"加好友"的按钮（排除本插件"自动加好友"开关文案）
     UIButton *target = nil;
@@ -495,7 +521,7 @@ static BOOL fjClickNativeAddFriend(void) {
     }
     if (!target) {
         // 原生按钮里没有 → 资料页可能是 H5，走 H5 兜底
-        if (sFJAddTick % 6 == 0) fjRecord(@"[自动加2] 原生无加好友按钮，尝试 H5 兜底");
+        if (sFJAddTick % 3 == 0) fjRecord(@"[自动加2] 原生无加好友按钮，尝试 H5 兜底");
         fjClickAddFriendH5();
         return NO;
     }
@@ -768,7 +794,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·进森林 v8.3";
+    title.text = @"🎯 加好友·进森林 v8.4";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1130,7 +1156,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v8.3 已加载（两段式自动加：森林H5→资料页加好友(原生+H5兜底) + 手动跳转）");
+        fjRecord(@"🚀 加好友插件 v8.4 已加载（两段式自动加：修复阶段2轮询被提前停掉 + 跨窗口找按钮）");
 
         // 注册页面出现 hook（与原插件形成链）
         Class web = NSClassFromString(@"H5WebViewController");
@@ -1190,6 +1216,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v8.3 installed (two-stage auto-add: H5 then native/H5 fallback + manual jump).");
+        NSLog(@"[FriendJump] v8.4 installed (two-stage auto-add: fix stage2 timer + multi-window).");
     }
 }
