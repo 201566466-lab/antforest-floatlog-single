@@ -93,6 +93,7 @@ static BOOL sFJForceHitOn = NO;
 static void fjStartAddTimer(NSString *uid);        // 【v8.1】持续轮询定时器
 static void fjStopAddTimer(void);
 static UIWindow *fjKeyWindow(void);                // 【v8.2】取前台 keyWindow（定义在下方）
+static NSString *fjTopVCName(UIWindow *w);         // 【v10.1-probe】顶层 VC 类名（定义在下方）
 
 static NSString *fjNow(void) {
     NSDateFormatter *f = [[NSDateFormatter alloc] init];
@@ -327,6 +328,174 @@ static void fjProbeReadClicks(id bridge) {
     fjProbeEvalJS(bridge, js, @"点击记录");
 }
 
+#pragma mark - 【v10.1-probe】资料页取证：pushWindow(profile) 之后的页面 DOM / 原生控件 / 点击定位
+// v10.0 日志证实：friendHome 的“加好友”按钮只调用 pushWindow 跳到 appId=20000166 个人主页，
+// 真正加好友发生在资料页。这里在跳转后周期快照资料页：所有 WKWebView 的 URL+好友按钮 DOM，
+// 所有原生控件的“好友/添加/申请”文字，以及用户点击命中的控件。
+static BOOL sFJProfileProbeOn = NO;
+static NSInteger sFJProfileProbeTicks = 0;
+static NSInteger sFJProbeTapLogCount = 0;
+static NSString *sFJProfileLastSnap = nil;
+static dispatch_source_t sFJProfileTimer = nil;
+static IMP sFJOrigSendEvent = NULL;
+
+static NSString *fjProbeViewText(UIView *v) {
+    if (!v) return @"";
+    NSMutableString *s = [NSMutableString string];
+    UIView *cur = v;
+    for (int i = 0; i < 7 && cur; i++) {
+        NSString *t = nil;
+        if ([cur isKindOfClass:UILabel.class]) t = ((UILabel *)cur).text;
+        else if ([cur isKindOfClass:UIButton.class]) t = [((UIButton *)cur) titleForState:UIControlStateNormal];
+        else if ([cur isKindOfClass:UITextField.class]) t = ((UITextField *)cur).text;
+        if (!t.length) t = cur.accessibilityLabel;
+        if (t.length) [s appendFormat:@"%@=%@; ", NSStringFromClass(cur.class), [t substringToIndex:MIN(t.length, 24)]];
+        cur = cur.superview;
+    }
+    return s;
+}
+
+static void fjProbeCollectWebViews(UIView *view, NSMutableArray *out) {
+    if (!view || out.count >= 6) return;
+    Class wk = NSClassFromString(@"WKWebView");
+    if (wk && [view isKindOfClass:wk]) { [out addObject:view]; return; }
+    for (UIView *s in view.subviews) fjProbeCollectWebViews(s, out);
+}
+
+static void fjProbeCollectNativeBtns(UIView *view, NSInteger depth, NSMutableArray<NSString *> *out) {
+    if (!view || depth > 30 || out.count >= 25) return;
+    if (view.tag == FJButtonTag || view.tag == 942206) return;
+    if (view.hidden || view.alpha <= 0.01) return;
+    NSString *txt = nil;
+    if ([view isKindOfClass:UILabel.class]) txt = ((UILabel *)view).text;
+    else if ([view isKindOfClass:UIButton.class]) txt = [((UIButton *)view) titleForState:UIControlStateNormal];
+    NSString *al = view.accessibilityLabel;
+    NSString *comb = [NSString stringWithFormat:@"%@ %@", txt ?: @"", al ?: @""];
+    if (comb.length > 1 && ([comb rangeOfString:@"好友"].location != NSNotFound ||
+                            [comb rangeOfString:@"申请"].location != NSNotFound ||
+                            [comb rangeOfString:@"关注"].location != NSNotFound ||
+                            [comb rangeOfString:@"添加"].location != NSNotFound ||
+                            [comb rangeOfString:@"加为"].location != NSNotFound)) {
+        if (txt.length || al.length) {
+            [out addObject:[NSString stringWithFormat:@"%@(%@) frame=(%.0f,%.0f,%.0fx%.0f) txt=%@ al=%@",
+                            NSStringFromClass(view.class), view.isUserInteractionEnabled ? @"可点" : @"不可点",
+                            view.frame.origin.x, view.frame.origin.y, view.frame.size.width, view.frame.size.height,
+                            txt.length > 20 ? [txt substringToIndex:20] : (txt ?: @""),
+                            al.length > 20 ? [al substringToIndex:20] : (al ?: @"")]];
+        }
+    }
+    for (UIView *s in view.subviews) fjProbeCollectNativeBtns(s, depth + 1, out);
+}
+
+static NSString *fjProbeDOMJS(void) {
+    return @"(function(){try{"
+    @"var out={url:(location.href||'').slice(0,220),title:document.title||'',btns:[]};"
+    @"var all=document.querySelectorAll('*');"
+    @"for(var i=0;i<all.length;i++){var e=all[i];"
+    @"var t=(e.innerText||e.textContent||'').replace(/\\s+/g,' ').trim();"
+    @"if(!t||t.length>20)continue;"
+    @"if(!(t.indexOf('加好友')>=0||t.indexOf('加为好友')>=0||t.indexOf('添加好友')>=0||t.indexOf('申请')>=0||t.indexOf('关注')>=0))continue;"
+    @"var r=e.getBoundingClientRect();if(r.width<=0||r.height<=0)continue;"
+    @"out.btns.push({tag:e.tagName,cls:(typeof e.className==='string'?e.className:'').slice(0,80),"
+    @"txt:t,al:(e.getAttribute&&e.getAttribute('aria-label'))||'',"
+    @"x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});"
+    @"if(out.btns.length>=8)break;}"
+    @"return JSON.stringify(out);}catch(e){return 'ERR:'+e.message;}})()";
+}
+
+static void fjProbeSnapshotProfile(void) {
+    @try {
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        // 1. 窗口 + 顶层 VC
+        NSArray *wins = UIApplication.sharedApplication.windows;
+        NSMutableArray *webviews = [NSMutableArray array];
+        for (UIWindow *w in wins) {
+            if (!w.hidden) {
+                [lines addObject:[NSString stringWithFormat:@"win=%@ VC=%@", NSStringFromCGRect(w.frame), fjTopVCName(w)]];
+                if (w.rootViewController && w.rootViewController.view) {
+                    fjProbeCollectWebViews(w.rootViewController.view, webviews);
+                } else {
+                    fjProbeCollectWebViews(w, webviews);
+                }
+            }
+        }
+        // 2. 原生控件（文字含 好友/申请/关注/添加）
+        NSMutableArray<NSString *> *nbtns = [NSMutableArray array];
+        for (UIWindow *w in wins) {
+            if (!w.hidden) fjProbeCollectNativeBtns(w, 0, nbtns);
+        }
+        if (nbtns.count) [lines addObject:[@"原生按钮: " stringByAppendingString:[nbtns componentsJoinedByString:@" | "]]];
+        else [lines addObject:@"原生按钮: (无匹配文字)"];
+        // 3. 每个 webview 的好友按钮 DOM
+        for (NSUInteger i = 0; i < webviews.count; i++) {
+            id wv = webviews[i];
+            NSString *u = @"";
+            @try { u = [wv valueForKey:@"URL"].absoluteString ?: @""; } @catch (NSException *e) {}
+            [lines addObject:[NSString stringWithFormat:@"webview[%lu] url=%@", (unsigned long)i, [u substringToIndex:MIN(u.length, 160)]]];
+            SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+            if ([wv respondsToSelector:evaluate]) {
+                ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(wv, evaluate, fjProbeDOMJS(), ^(id result, NSError *error) {
+                    @try {
+                        if (error) return;
+                        NSString *s = [result isKindOfClass:NSString.class] ? (NSString *)result : fjStringify(result);
+                        fjRecord([NSString stringWithFormat:@"[资料页DOM] wv%lu %@", (unsigned long)i, s]);
+                    } @catch (NSException *e) {}
+                });
+            }
+        }
+        NSString *snap = [lines componentsJoinedByString:@" || "];
+        if (!sFJProfileLastSnap || ![snap isEqualToString:sFJProfileLastSnap]) {
+            sFJProfileLastSnap = [snap copy];
+            fjRecord([NSString stringWithFormat:@"[资料页快照 #%ld] %@", (long)sFJProfileProbeTicks, snap]);
+        }
+    } @catch (NSException *e) {
+        fjRecord([NSString stringWithFormat:@"[资料页快照] 异常: %@", e.reason]);
+    }
+}
+
+static void fjProbeStartProfileProbe(NSString *reason) {
+    if (sFJProfileProbeOn) return;
+    sFJProfileProbeOn = YES;
+    sFJProfileProbeTicks = 0;
+    sFJProfileLastSnap = nil;
+    fjRecord([NSString stringWithFormat:@"[v10.1-probe] 检测到进入资料页(%@)，开始快照取证", reason ?: @"?"]);
+    if (sFJProfileTimer) { dispatch_source_cancel(sFJProfileTimer); sFJProfileTimer = nil; }
+    sFJProfileTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(sFJProfileTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                              (uint64_t)(1.2 * NSEC_PER_SEC), (uint64_t)(0.2 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(sFJProfileTimer, ^{
+        sFJProfileProbeTicks++;
+        if (sFJProfileProbeTicks > 18) {
+            if (sFJProfileTimer) { dispatch_source_cancel(sFJProfileTimer); sFJProfileTimer = nil; }
+            fjRecord(@"[v10.1-probe] 资料页快照结束（18次）");
+            return;
+        }
+        fjProbeSnapshotProfile();
+    });
+    dispatch_resume(sFJProfileTimer);
+}
+
+// 被动监听用户点击（只记录，不拦截）：点中哪个控件、屏幕坐标
+static void fjHookedSendEvent(id self, SEL _cmd, UIEvent *ev) {
+    @try {
+        if (sFJProfileProbeOn && ev && ev.type == UIEventTypeTouches && sFJProbeTapLogCount < 40) {
+            NSSet *ts = [ev allTouches];
+            for (UITouch *t in ts) {
+                if (t.phase == UITouchPhaseEnded) {
+                    CGPoint pt = [t locationInWindow];
+                    UIView *v = t.view;
+                    NSString *chain = fjProbeViewText(v);
+                    if (!chain.length && v.superview) chain = fjProbeViewText(v.superview);
+                    sFJProbeTapLogCount++;
+                    fjRecord([NSString stringWithFormat:@"[点击定位] (%.0f,%.0f) view=%@ %@",
+                              pt.x, pt.y, v ? NSStringFromClass(v.class) : @"nil", chain]);
+                }
+            }
+        }
+    } @catch (NSException *e) {}
+    if (sFJOrigSendEvent) ((void (*)(id, SEL, UIEvent *))sFJOrigSendEvent)(self, _cmd, ev);
+}
+
 // 【v10.0-probe】H5 网络层抓包：hook XHR / fetch / AlipayJSBridge.call，把请求压到 window.__fjNetLogs。
 // 只记录、不改变行为（原函数照常调用）。
 static void fjProbeInstallNetHook(id bridge) {
@@ -388,7 +557,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
     sFJProbeHitCount = 0;
-    fjRecord(@"[v10.0-probe] 已锁定对方：抓包模式（不自动点击、不注入触摸），请手动点『加好友』");
+    fjRecord(@"[v10.1-probe] 已锁定对方：抓包模式。请①点森林页『加好友』②在资料页再点一次『加好友』");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -425,7 +594,7 @@ static void fjStartAddTimer(NSString *uid) {
     // fjStartAddTimer（跳转/重新锁定等），定时器就被停掉且不再重启，阶段2永远不跑。
     // 现在只有「阶段1+阶段2都完成」才不启动。
     if ([uid isEqualToString:sFJAutoAddDoneFor] && [uid isEqualToString:sFJNativeAddDoneFor]) return;
-    fjRecord([NSString stringWithFormat:@"[v10.0-probe] 轮询启动：阶段1=%@ 阶段2=%@",
+    fjRecord([NSString stringWithFormat:@"[v10.1-probe] 轮询启动：阶段1=%@ 阶段2=%@",
               [uid isEqualToString:sFJAutoAddDoneFor] ? @"已点" : @"待点",
               [uid isEqualToString:sFJNativeAddDoneFor] ? @"已点" : @"待点"]);
     sFJAddTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -1233,7 +1402,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·抓包 v10.0-probe";
+    title.text = @"🎯 加好友·抓包 v10.1-probe";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1588,6 +1757,7 @@ static id fjHookedDataTask(id self, SEL _cmd, NSURLRequest *req) {
     return ((id (*)(id, SEL, NSURLRequest *))sFJOrigDataTask)(self, _cmd, req);
 }
 
+static NSInteger sFJNavLogCount = 0;
 static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
     sFJCurrentBridge = self;
     @try {
@@ -1597,6 +1767,22 @@ static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
         // msgStr 里可能含多个 pushWindow（含收能量遍历），不从中抓 userId，避免污染目标
         // 【v7.0-probe】抓 JS→原生里"非查询"调用（加好友接口就在这里）
         fjProbeOutgoingMsg(msg);
+        // 【v10.1-probe】监听 pushWindow：friendHome「加好友」按钮实际只做 pushWindow 到个人主页(appId=20000166)
+        @try {
+            NSString *rawMsg = fjStringify(msg);
+            if ([rawMsg rangeOfString:@"pushWindow"].location != NSNotFound && sFJNavLogCount < 20) {
+                sFJNavLogCount++;
+                fjRecord([NSString stringWithFormat:@"[抓包][nav] pushWindow 消息: %@", rawMsg.length > 400 ? [rawMsg substringToIndex:400] : rawMsg]);
+            }
+            if ([rawMsg rangeOfString:@"20000166"].location != NSNotFound ||
+                [rawMsg rangeOfString:@"actionType=profile"].location != NSNotFound ||
+                [rawMsg rangeOfString:@"stranger_to_profile"].location != NSNotFound) {
+                fjProbeStartProfileProbe(@"pushWindow profile");
+            }
+            if (![urlStr containsString:@"friendHome.html"] && [urlStr rangeOfString:@"alipay.com"].location != NSNotFound) {
+                fjProbeStartProfileProbe(@"页面URL变化");
+            }
+        } @catch (NSException *e) {}
         // 【v7.0-probe】进入对方森林页后，开启 DOM/点击取证
         if (sFJTargetLocked && sFJPendingShareId.length &&
             [urlStr containsString:@"friendHome.html"] && [urlStr containsString:@"fxyoushangjiao"]) {
@@ -1639,7 +1825,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友抓包版 v10.0-probe 已加载（被动抓包：JSBridge+H5网络+NSURLSession；不自动点击/不注入触摸）");
+        fjRecord(@"🚀 加好友抓包版 v10.1-probe 已加载（资料页取证：快照DOM/原生控件+点击定位，不自动点击）");
 
         // 【v10.0-probe】不再注入触摸，也不再 hook hitTest（v9.3 的那行安装已移除，源码保留备查）
 
@@ -1661,6 +1847,8 @@ static void fjInstall(void) {
         // 【v10.0-probe】原生网络层抓包（只读记录，不改行为）+ H5 抓包日志读取定时器
         fjHook([NSURLSession class], @selector(dataTaskWithRequest:completionHandler:), (IMP)fjHookedDataTaskComp, &sFJOrigDataTaskComp);
         fjHook([NSURLSession class], @selector(dataTaskWithRequest:), (IMP)fjHookedDataTask, &sFJOrigDataTask);
+        // 【v10.1-probe】被动记录用户在资料页的点击位置/控件（不拦截、不修改事件）
+        fjHook([UIWindow class], @selector(sendEvent:), (IMP)fjHookedSendEvent, &sFJOrigSendEvent);
         fjStartNetLogTimer();
 
         // App 激活时延迟挂按钮
@@ -1706,6 +1894,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v10.0-probe installed (passive sniffer: jsbridge + h5 xhr/fetch + nsurlsession).");
+        NSLog(@"[FriendJump] v10.1-probe installed (profile page snapshot + tap logger + passive sniffer).");
     }
 }
