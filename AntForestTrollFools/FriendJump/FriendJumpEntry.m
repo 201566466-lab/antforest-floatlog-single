@@ -654,7 +654,7 @@ static void fjProbeTryAXActivate(void) {
         BOOL ok = NO;
         @try {
             if ([e respondsToSelector:@selector(accessibilityActivate)]) {
-                ok = [(id<UIAccessibility>)e accessibilityActivate];
+                ok = ((BOOL (*)(id, SEL))objc_msgSend)(e, @selector(accessibilityActivate));
             }
         } @catch (NSException *ex) {}
         fjRecord([NSString stringWithFormat:@"[v10.3] accessibilityActivate=%@ (第%ld次)", ok ? @"YES" : @"NO", (long)sFJAXTryCount]);
