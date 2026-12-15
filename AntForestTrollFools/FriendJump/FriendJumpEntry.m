@@ -1197,6 +1197,84 @@ static void fjStartNetLogTimer(void) {
     dispatch_resume(sFJNetLogTimer);
 }
 
+// 【v10.5】恢复「蚂蚁森林页面的跳转」：进入好友森林 H5 后，自动点页面上的『加好友』按钮，
+// 由支付宝自己的 H5 逻辑 pushWindow 跳到对方资料页（原生资料页的加好友仍由 v10.4 的 oneTapGesture 完成）。
+static dispatch_source_t sFJStage1Timer = nil;
+static NSInteger sFJStage1Ticks = 0;
+static NSInteger sFJStage1Clicks = 0;
+
+static void fjStopStage1Timer(void) {
+    if (sFJStage1Timer) { dispatch_source_cancel(sFJStage1Timer); sFJStage1Timer = nil; }
+}
+
+static NSString *fjStage1ClickJS(void) {
+    return @"(function(){try{"
+    @"if(window.__fjStage1At&&Date.now()-window.__fjStage1At<2600)return 'WAIT';"
+    @"function vis(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0;}"
+    @"var b=document.querySelector('[class*=\"addFriendAction\"]');"
+    @"if(!b)b=document.querySelector('[role=\"button\"][aria-label=\"加好友\"]');"
+    @"if(!b)b=document.querySelector('[aria-label=\"加好友\"]');"
+    @"if(!b){var all=document.querySelectorAll('button,[role=button],div,span,a');"
+    @"for(var i=0;i<all.length;i++){var e=all[i];if(!vis(e))continue;"
+    @"var t=(e.textContent||'').trim();"
+    @"if(t==='加好友'||t==='加为好友'||t==='添加好友'||"
+    @"(e.getAttribute&&((e.getAttribute('aria-label')||'').indexOf('加好友')>=0))){b=e;break;}}}"
+    @"if(!b)return 'NOTFOUND'; if(!vis(b))return 'INVISIBLE';"
+    @"var r=b.getBoundingClientRect();var x=r.left+r.width/2,y=r.top+r.height/2;"
+    @"window.__fjStage1At=Date.now();"
+    @"function mE(t){try{return new MouseEvent(t,{bubbles:true,cancelable:true,view:window,clientX:x,clientY:y});}catch(e){return null;}}"
+    @"function mT(t){try{var T=window.Touch,TE=window.TouchEvent;if(!T||!TE)return null;"
+    @"var tt=new T({identifier:1,target:b,clientX:x,clientY:y,pageX:x,pageY:y,screenX:x,screenY:y});"
+    @"var o={touches:[tt],targetTouches:[tt],changedTouches:[tt],bubbles:true,cancelable:true};"
+    @"if(t==='touchend'){o.touches=[];o.targetTouches=[];}"
+    @"return new TE(t,o);}catch(e){return null;}}"
+    @"function fire(t){var e=mT(t);if(!e)e=mE(t);if(e)try{b.dispatchEvent(e);}catch(er){}}"
+    @"fire('touchstart');fire('mousedown');fire('touchend');fire('mouseup');fire('click');"
+    @"try{if(typeof b.click==='function')b.click();}catch(e){}"
+    @"return 'TAPPED';}catch(e){return 'ERR:'+e.message;}})()";
+}
+
+static void fjRestartStage1AutoJump(id bridge) {
+    fjStopStage1Timer();
+    sFJStage1Ticks = 0;
+    sFJStage1Clicks = 0;
+    id capturedBridge = bridge;
+    sFJStage1Timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(sFJStage1Timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                              (uint64_t)(1.2 * NSEC_PER_SEC), (uint64_t)(0.2 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(sFJStage1Timer, ^{
+        sFJStage1Ticks++;
+        if (sFJStage1Ticks > 14) {
+            fjStopStage1Timer();
+            if (!sFJProfileProbeOn && !fjProfilePageVisible()) fjRecord(@"[v10.5] 森林页自动跳转等待超时（可手动点加好友）");
+            return;
+        }
+        if (sFJProfileProbeOn || fjProfilePageVisible()) {
+            fjRecord([NSString stringWithFormat:@"[v10.5] ✅ 已自动进入资料页（森林页跳转成功，第%.0fs）", sFJStage1Ticks * 1.2]);
+            fjStopStage1Timer();
+            return;
+        }
+        if (sFJStage1Clicks >= 3) return; // 已点 3 次，只等页面跳转
+        id webview = fjWebViewForBridge(sFJCurrentBridge ?: capturedBridge);
+        if (!webview) return;
+        SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
+        ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, fjStage1ClickJS(), ^(id result, NSError *error) {
+            @try {
+                if (error) return;
+                NSString *s = [result isKindOfClass:NSString.class] ? (NSString *)result : @"";
+                if ([s hasPrefix:@"TAPPED"]) {
+                    sFJStage1Clicks++;
+                    fjRecord([NSString stringWithFormat:@"[v10.5] ✅ 已自动点森林页『加好友』(第%ld次)，正在跳转资料页", (long)sFJStage1Clicks]);
+                } else if (s.length && ![s hasPrefix:@"NOTFOUND"] && ![s hasPrefix:@"INVISIBLE"] && ![s hasPrefix:@"WAIT"]) {
+                    if (sFJStage1Ticks <= 2 || sFJStage1Ticks % 5 == 0)
+                        fjRecord([NSString stringWithFormat:@"[v10.5] 森林页自动跳转状态: %@", s]);
+                }
+            } @catch (NSException *e) {}
+        });
+    });
+    dispatch_resume(sFJStage1Timer);
+}
+
 // 新分享码会话开始探测：延迟安装 click/net hook + 抓 DOM，并在几个时间点读点击记录
 static void fjProbeBegin(id bridge, NSString *shareId) {
     if (!bridge || !shareId.length) return;
@@ -1205,7 +1283,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
     sFJProbeHitCount = 0;
-    fjRecord(@"[v10.4-probe] 已锁定对方：请点森林页『加好友』→进资料页后本版会自动触发右下角『加好友』手势（并抓包）");
+    fjRecord(@"[v10.5] 已锁定对方：将自动点森林页『加好友』跳资料页 → 自动点资料页『加好友』（也可手动点）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -1217,10 +1295,8 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
             fjProbeReadClicks(weakBridge);
         });
     }
-    // 【v10.0-probe】抓包版：不启动自动加好友轮询（不点按钮、不注入触摸），完全让用户手动点一次。
-    // if (fjAutoAddEnabled()) {
-    //     fjStartAddTimer(sFJPendingUserId);
-    // }
+    // 【v10.5】恢复森林页自动跳转（自动点 H5『加好友』→ 资料页）
+    if (fjAutoAddEnabled()) fjRestartStage1AutoJump(bridge);
 }
 
 #pragma mark - 【v8.1】自动加好友持续轮询定时器
@@ -1927,6 +2003,46 @@ static id fjWebViewForBridge(id bridge) {
     return nil;
 }
 
+// 【v10.5】在资料页直接点绿色箭头跳森林时：先退回资料页，再让森林 H5 pushWindow
+static BOOL sFJPopProfileRetried = NO;
+
+static void fjPopProfilePage(void) {
+    @try {
+        UIWindow *win = fjKeyWindow();
+        UIViewController *top = win.rootViewController;
+        while (top.presentedViewController) top = top.presentedViewController;
+        if ([top isKindOfClass:UINavigationController.class]) {
+            UIViewController *navTop = ((UINavigationController *)top).topViewController;
+            if (navTop) top = navTop;
+        }
+        NSString *cn = NSStringFromClass(top.class);
+        fjRecord([NSString stringWithFormat:@"[跳转] 当前在资料页(%@)，先退出资料页", cn]);
+        if (top.navigationController) {
+            [top.navigationController popViewControllerAnimated:NO];
+        } else if (top.presentingViewController) {
+            [top.presentingViewController dismissViewControllerAnimated:NO completion:nil];
+        }
+    } @catch (NSException *e) {}
+}
+
+static id fjFindFriendHomeWebView(NSString *uid) {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.hidden || w.alpha <= 0.01) continue;
+        NSMutableArray *wvs = [NSMutableArray array];
+        fjProbeCollectWebViews(w.rootViewController.view ?: w, wvs);
+        for (id wv in wvs) {
+            NSString *u = @"";
+            @try {
+                id uo = [wv valueForKey:@"URL"];
+                if ([uo isKindOfClass:NSURL.class]) u = ((NSURL *)uo).absoluteString ?: @"";
+                else if ([uo isKindOfClass:NSString.class]) u = (NSString *)uo;
+            } @catch (NSException *e) {}
+            if ([u containsString:@"friendHome.html"] && (!uid.length || [u containsString:uid])) return wv;
+        }
+    }
+    return nil;
+}
+
 // 执行跳转：只对当前 bridge 的 webview 注入 pushWindow
 static void fjJumpToFriendHome(void) {
     NSString *friendId = sFJPendingUserId;
@@ -1949,6 +2065,24 @@ static void fjJumpToFriendHome(void) {
     NSString *key = [NSString stringWithFormat:@"%@|%@", friendId, shareId ?: @""];
     @synchronized (sFJJumpedKeys) {
         if ([sFJJumpedKeys containsObject:key]) return;
+    }
+
+    // 【v10.5】当前在原生资料页(B2H/CKFalcon)时，pushWindow 会压在资料页下面看不见 →
+    // 先退出资料页，再对下面的森林 H5 注入 pushWindow 重载成对方森林。
+    if (fjProfilePageVisible()) {
+        if (!sFJPopProfileRetried) {
+            sFJPopProfileRetried = YES;
+            fjPopProfilePage();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                sFJPopProfileRetried = NO;
+                @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeObject:key]; }
+                fjJumpToFriendHome();
+            });
+            return;
+        }
+        sFJPopProfileRetried = NO;
+        fjRecord(@"[跳转] 资料页未能退出，停止跳转");
+        return;
     }
 
     // 当前页面已是对方森林 → 不重复跳
@@ -1985,6 +2119,7 @@ static void fjJumpToFriendHome(void) {
         "}}catch(e){console.log('FriendJump err',e);}})();", escaped];
 
     id webview = fjWebViewForBridge(sFJCurrentBridge);
+    if (!webview) webview = fjFindFriendHomeWebView(friendId); // 【v10.5】退回后 bridge 失效时按 URL 兜底找森林页
     if (!webview) {
         fjRecord(@"[跳转] 未定位到当前 webview，放弃（绝不遍历全 App）");
         dispatch_async(dispatch_get_main_queue(), ^{ fjToast(@"没找到蚂蚁森林页面，先打开一次森林再点"); });
@@ -2050,7 +2185,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·抓包 v10.4-probe";
+    title.text = @"🎯 加好友·自动 v10.5-probe";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -2327,6 +2462,7 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
                     sFJRealTapCount = 0;   // 【v9.0】新会话重置真实触摸计数
                     sFJProbeShareId = nil;
                     sFJProbeClickHookInstalled = NO;
+                    fjStopStage1Timer();   // 【v10.5】新会话停掉上一次的森林页自动跳转
                     if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
                     @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeAllObjects]; }
                     fjRecord([NSString stringWithFormat:@"[扫码] 新会话 shareId=%@，等待锁定对方", sid]);
@@ -2529,7 +2665,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友抓包版 v10.4-probe 已加载（Falcon 资料页原生手势自动触发 oneTapGesture + 事件信息取证）");
+        fjRecord(@"🚀 加好友插件 v10.5-probe 已加载（森林页自动跳资料页 + 资料页自动点加好友 + 跳对方森林修复）");
 
         // 【v10.0-probe】不再注入触摸，也不再 hook hitTest（v9.3 的那行安装已移除，源码保留备查）
 
@@ -2609,6 +2745,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v10.4-probe installed (Falcon native oneTapGesture auto trigger + event introspection).");
+        NSLog(@"[FriendJump] v10.5-probe installed (auto forest-page jump + Falcon oneTapGesture auto add + jump-to-forest fix).");
     }
 }
