@@ -92,6 +92,7 @@ static UIView *sFJForceHitView = nil;
 static CGPoint sFJForceHitPt = {0, 0};
 static BOOL sFJForceHitOn = NO;
 static void fjStartAddTimer(NSString *uid);        // 【v8.1】持续轮询定时器
+static void fjJumpToFriendHome(void);              // 【v10.8】自动/手动跳对方森林（定义在下方）
 static void fjStopAddTimer(void);
 static UIWindow *fjKeyWindow(void);                // 【v8.2】取前台 keyWindow（定义在下方）
 static BOOL fjHook(Class cls, SEL sel, IMP replacement, IMP *original);
@@ -557,6 +558,98 @@ static id fjProbeMakeFakeTapGesture(void) {
 
 static void fjProbeDumpHierOnce(NSString *prefix, NSInteger budget);
 
+// 【v10.8】资料页自动点按后的收尾监控：
+// 资料页是原生 Falcon 页面，加好友后森林 H5 不会自动刷新，桥回包里的 isMyFriend 确认事件收不到，
+// 所以改为以“自动点按完加好友按钮”为起点：无验证弹窗等 2.5s 后自动进森林；有验证弹窗等弹窗关闭后再进。
+static dispatch_source_t sFJPostTapTimer = nil;
+static BOOL sFJPostTapSawDialog = NO;
+static NSInteger sFJPostTapTicks = 0;
+static NSInteger sFJPostTapDialogGoneTicks = 0;
+
+static void fjStopPostTapWatch(void) {
+    if (sFJPostTapTimer) { dispatch_source_cancel(sFJPostTapTimer); sFJPostTapTimer = nil; }
+}
+
+static BOOL fjFindVisibleTextView(UIView *v, NSInteger depth) {
+    if (!v || v.hidden || v.alpha < 0.05 || depth > 14) return NO;
+    if ([v isKindOfClass:UITextView.class]) {
+        CGRect f = [v convertRect:v.bounds toView:nil];
+        if (f.size.width > 60 && f.size.height > 40) return YES;
+    }
+    for (UIView *s in v.subviews) {
+        if (fjFindVisibleTextView(s, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+static BOOL fjVerifyDialogVisible(void) {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.hidden || w.alpha < 0.05) continue;
+        if (fjFindVisibleTextView(w, 0)) return YES;
+    }
+    return NO;
+}
+
+static void fjScheduleAutoEnterForest(NSString *reason) {
+    NSString *uidNow = [sFJPendingUserId copy];
+    if (!uidNow.length || !fjAutoAddEnabled()) return;
+    if (sFJAutoJumpedFor && [sFJAutoJumpedFor isEqualToString:uidNow]) return;
+    sFJAutoJumpedFor = uidNow;
+    fjRecord([NSString stringWithFormat:@"[v10.8] %@，自动进入对方蚂蚁森林", reason ?: @"加好友完成"]);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (![uidNow isEqualToString:sFJPendingUserId]) return;
+        if (!fjAutoAddEnabled()) return;
+        fjJumpToFriendHome();
+    });
+}
+
+static void fjStartPostTapWatch(void) {
+    fjStopPostTapWatch();
+    sFJPostTapSawDialog = NO;
+    sFJPostTapTicks = 0;
+    sFJPostTapDialogGoneTicks = 0;
+    sFJPostTapTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(sFJPostTapTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                              (uint64_t)(0.5 * NSEC_PER_SEC), (uint64_t)(0.1 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(sFJPostTapTimer, ^{
+        @try {
+            sFJPostTapTicks++;
+            NSString *uidNow = sFJPendingUserId;
+            if (!uidNow.length || (sFJAutoJumpedFor && [sFJAutoJumpedFor isEqualToString:uidNow])) {
+                fjStopPostTapWatch();
+                return;
+            }
+            if (!fjProfilePageVisible()) {
+                if (sFJPostTapTicks >= 6) fjStopPostTapWatch(); // 已不在资料页，交给其它路径
+                return;
+            }
+            BOOL dlg = fjVerifyDialogVisible();
+            if (dlg) {
+                if (!sFJPostTapSawDialog) {
+                    sFJPostTapSawDialog = YES;
+                    fjRecord(@"[v10.8] 检测到加好友验证弹窗，等弹窗关闭后再自动进入森林");
+                }
+                sFJPostTapDialogGoneTicks = 0;
+                return;
+            }
+            if (sFJPostTapSawDialog) {
+                sFJPostTapDialogGoneTicks++;
+                if (sFJPostTapDialogGoneTicks >= 2) {
+                    fjStopPostTapWatch();
+                    fjScheduleAutoEnterForest(@"验证弹窗已关闭");
+                }
+                return;
+            }
+            // 无弹窗：点按后等 2.5s 视为加好友已完成
+            if (sFJPostTapTicks >= 5) {
+                fjStopPostTapWatch();
+                fjScheduleAutoEnterForest(@"资料页加好友点按完成");
+            }
+        } @catch (NSException *e) { fjStopPostTapWatch(); }
+    });
+    dispatch_resume(sFJPostTapTimer);
+}
+
 static void fjProbeAutoTapProfileBar(void) {
     if (sFJAutoTapDone) return;
     sFJAutoTapDone = YES;
@@ -588,6 +681,8 @@ static void fjProbeAutoTapProfileBar(void) {
         fjRecord(@"[v10.4] 自动点按：调用 oneTapGesture: 开始");
         ((void (*)(id, SEL, id))objc_msgSend)(bar, sel, g);
         fjRecord(@"[v10.4] 自动点按：oneTapGesture: 返回");
+        // 【v10.8】点按已发出：启动收尾监控，加好友完成后自动进入对方森林
+        fjStartPostTapWatch();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             fjProbeDumpCKPInteresting(@"点按后");
             fjProbeDumpAX(@"自动点按后");
@@ -1208,6 +1303,10 @@ static void fjStartNetLogTimer(void) {
 // 之前新扫码时没清 sFJProfileProbeOn，森林页阶段1第1秒就会误判“已进入资料页”，直接停掉自动点『加好友』。
 static void fjResetProfileProbeState(void) {
     if (sFJProfileTimer) { dispatch_source_cancel(sFJProfileTimer); sFJProfileTimer = nil; }
+    fjStopPostTapWatch();
+    sFJPostTapSawDialog = NO;
+    sFJPostTapTicks = 0;
+    sFJPostTapDialogGoneTicks = 0;
     sFJProfileProbeOn = NO;
     sFJProfileProbeTicks = 0;
     sFJProfileLastSnap = nil;
@@ -2227,7 +2326,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·自动 v10.7-probe";
+    title.text = @"🎯 加好友·自动 v10.8-probe";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -2724,7 +2823,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v10.7-probe 已加载（资料页只刷新一次 + 加好友成功自动进对方森林）");
+        fjRecord(@"🚀 加好友插件 v10.8-probe 已加载（资料页加好友完成后自动进对方森林，兼容验证弹窗）");
 
         // 【v10.0-probe】不再注入触摸，也不再 hook hitTest（v9.3 的那行安装已移除，源码保留备查）
 
@@ -2804,6 +2903,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v10.7-probe installed (single profile push + auto enter forest after add).");
+        NSLog(@"[FriendJump] v10.8-probe installed (post-tap auto enter forest watch).");
     }
 }
