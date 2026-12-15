@@ -93,6 +93,7 @@ static BOOL sFJForceHitOn = NO;
 static void fjStartAddTimer(NSString *uid);        // 【v8.1】持续轮询定时器
 static void fjStopAddTimer(void);
 static UIWindow *fjKeyWindow(void);                // 【v8.2】取前台 keyWindow（定义在下方）
+static BOOL fjHook(Class cls, SEL sel, IMP replacement, IMP *original);
 static NSString *fjTopVCName(UIWindow *w);         // 【v10.1-probe】顶层 VC 类名（定义在下方）
 
 static NSString *fjNow(void) {
@@ -385,6 +386,211 @@ static BOOL sFJAXAfterTapDumped = NO;
 static BOOL sFJGestureDumped = NO;
 static BOOL sFJClassNamesDumped = NO;
 
+// 【v10.4-probe】Falcon 资料页：CKSelf-drawn 引擎没有无障碍节点，但底栏 CKPView 的原生手势
+// 处理器是 CKPView.oneTapGesture:。这里直接构造一个“已完成点击”的假手势并调用该 handler，
+// 同时 dump CKPView 的 _oneTap/_longPress/_conflictPan 等 ivar，确认真实事件绑定。
+static BOOL sFJAutoTapScheduled = NO;
+static BOOL sFJAutoTapDone = NO;
+static UIView *sFJAutoTapBar = nil;
+static CGPoint sFJAutoTapWinPt = {0, 0};
+static NSString *sFJHierPrefix = @"控件树";
+static IMP sFJOrigOneTap = NULL;
+
+static void fjProbeDumpAX(NSString *tag);
+static void fjProbeDumpGestures(void);
+static void fjProbeDumpIvarList(NSString *clsName);
+static void fjProbeDumpClassNames(void);
+static void fjProbeDumpHier(UIView *v, NSInteger depth, NSInteger *idx);
+
+static BOOL fjViewTreeContainsClass(UIView *v, Class cls, NSInteger depth) {
+    if (!v || !cls || depth > 14) return NO;
+    if ([v isKindOfClass:cls]) return YES;
+    for (UIView *s in v.subviews) {
+        if (fjViewTreeContainsClass(s, cls, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+// 资料页是否可见：顶层 VC 是 B2HPageViewController 或窗口里出现 CKFalconPageView。
+// 注意不能用“页面URL变化”判断——进对方森林 H5(friendHome.html) 时 URL 也会变，会提前误触发。
+static BOOL fjProfilePageVisible(void) {
+    @try {
+        Class falcon = NSClassFromString(@"CKFalconPageView");
+        for (UIWindow *w in UIApplication.sharedApplication.windows) {
+            if (w.hidden || w.alpha <= 0.01) continue;
+            UIViewController *vc = w.rootViewController;
+            int depth = 0;
+            while (vc && depth < 8) {
+                NSString *cn = NSStringFromClass(vc.class);
+                if ([cn containsString:@"B2HPageViewController"]) return YES;
+                if (vc.presentedViewController) { vc = vc.presentedViewController; depth++; continue; }
+                break;
+            }
+            if (falcon) {
+                UIView *root = w.rootViewController.view ?: w;
+                if (fjViewTreeContainsClass(root, falcon, 0)) return YES;
+            }
+        }
+    } @catch (NSException *e) {}
+    return NO;
+}
+
+static void fjCollectCKPViews(UIView *v, NSInteger depth, NSMutableArray<UIView *> *out) {
+    if (!v || depth > 16 || out.count >= 12) return;
+    if (v.tag == FJButtonTag) return;
+    if ([NSStringFromClass(v.class) isEqualToString:@"CKPView"]) [out addObject:v];
+    for (UIView *s in v.subviews) fjCollectCKPViews(s, depth + 1, out);
+}
+
+static NSString *fjProbeIvarValueDesc(id obj, NSString *ivName) {
+    @try {
+        Ivar iv = class_getInstanceVariable([obj class], ivName.UTF8String);
+        if (!iv) iv = class_getInstanceVariable([obj class], [@"_" stringByAppendingString:ivName].UTF8String);
+        if (!iv) return @"(noivar)";
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (!enc || enc[0] != '@') return [NSString stringWithFormat:@"(%s)", enc ?: "?"];
+        id val = object_getIvar(obj, iv);
+        if (!val) return @"nil";
+        NSString *d = @"";
+        @try { d = [val description] ?: @""; } @catch (NSException *e) { d = @"(desc-err)"; }
+        d = [d stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        if (d.length > 90) d = [d substringToIndex:90];
+        return [NSString stringWithFormat:@"%@{%@}", NSStringFromClass([val class]), d];
+    } @catch (NSException *e) { return @"(err)"; }
+}
+
+static void fjProbeDumpCKPInteresting(NSString *tag) {
+    NSMutableArray<UIView *> *bars = [NSMutableArray array];
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.hidden || w.alpha <= 0.01) continue;
+        fjCollectCKPViews(w.rootViewController.view ?: w, 0, bars);
+    }
+    fjRecord([NSString stringWithFormat:@"[v10.4] CKPView 共%lu个 (%@)", (unsigned long)bars.count, tag ?: @""]);
+    NSInteger n = 0;
+    for (UIView *v in bars) {
+        if (n >= 8) break;
+        n++;
+        fjRecord([NSString stringWithFormat:@"[v10.4] CKP%ld(%.0f,%.0f %.0fx%.0f) id=%@ tap=%@ lp=%@ cf=%@ gr=%lu",
+                  (long)n, v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height,
+                  fjProbeIvarValueDesc(v, @"uniqueId"),
+                  fjProbeIvarValueDesc(v, @"oneTap"),
+                  fjProbeIvarValueDesc(v, @"longPress"),
+                  fjProbeIvarValueDesc(v, @"conflictPan"),
+                  (unsigned long)v.gestureRecognizers.count]);
+    }
+}
+
+static void fjProbeDumpMethods(NSString *clsName, NSArray<NSString *> *keys, NSInteger maxN) {
+    @try {
+        Class c = NSClassFromString(clsName);
+        if (!c) { fjRecord([NSString stringWithFormat:@"[v10.4] 类不存在 %@", clsName]); return; }
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(c, &n);
+        NSMutableArray<NSString *> *hits = [NSMutableArray array];
+        for (unsigned int i = 0; i < n && hits.count < (NSUInteger)maxN; i++) {
+            NSString *sn = NSStringFromSelector(method_getName(ms[i]));
+            NSString *low = sn.lowercaseString;
+            BOOL ok = (keys.count == 0);
+            for (NSString *k in keys) {
+                if ([low containsString:k]) { ok = YES; break; }
+            }
+            if (ok && ![hits containsObject:sn]) [hits addObject:sn];
+        }
+        free(ms);
+        fjRecord([NSString stringWithFormat:@"[v10.4] 方法 %@(%u) 命中%lu个", clsName, n, (unsigned long)hits.count]);
+        for (NSUInteger i = 0; i < hits.count; i += 3) {
+            NSRange r = NSMakeRange(i, MIN(3, hits.count - i));
+            fjRecord([NSString stringWithFormat:@"[v10.4] %@: %@", clsName,
+                      [[hits subarrayWithRange:r] componentsJoinedByString:@", "]]);
+        }
+    } @catch (NSException *e) {}
+}
+
+// 假手势：继承 UIGestureRecognizer，覆盖 state/locationInView:/view 等，模拟“点已结束”
+static CGPoint fjFakeGRLocationInView(id self, SEL _cmd, UIView *view) {
+    if (!view) return sFJAutoTapWinPt;
+    return [view convertPoint:sFJAutoTapWinPt fromView:nil];
+}
+static CGPoint fjFakeGRLocationOfTouch(id self, SEL _cmd, NSUInteger idx, UIView *view) {
+    return fjFakeGRLocationInView(self, _cmd, view);
+}
+static UIGestureRecognizerState fjFakeGRState(id self, SEL _cmd) { return UIGestureRecognizerStateEnded; }
+static UIView *fjFakeGRView(id self, SEL _cmd) { return sFJAutoTapBar; }
+static NSUInteger fjFakeGRNumber(id self, SEL _cmd) { return 1; }
+
+static id fjProbeMakeFakeTapGesture(void) {
+    Class base = [UIGestureRecognizer class];
+    Class cls = NSClassFromString(@"FJFakeTapGestureRecognizer");
+    if (!cls) {
+        cls = objc_allocateClassPair(base, "FJFakeTapGestureRecognizer", 0);
+        if (cls) {
+            Method m;
+            m = class_getInstanceMethod(base, @selector(locationInView:));
+            if (m) class_addMethod(cls, @selector(locationInView:), (IMP)fjFakeGRLocationInView, method_getTypeEncoding(m));
+            m = class_getInstanceMethod(base, @selector(locationOfTouch:inView:));
+            if (m) class_addMethod(cls, @selector(locationOfTouch:inView:), (IMP)fjFakeGRLocationOfTouch, method_getTypeEncoding(m));
+            m = class_getInstanceMethod(base, @selector(state));
+            if (m) class_addMethod(cls, @selector(state), (IMP)fjFakeGRState, method_getTypeEncoding(m));
+            m = class_getInstanceMethod(base, @selector(view));
+            if (m) class_addMethod(cls, @selector(view), (IMP)fjFakeGRView, method_getTypeEncoding(m));
+            m = class_getInstanceMethod(base, @selector(numberOfTouches));
+            if (m) class_addMethod(cls, @selector(numberOfTouches), (IMP)fjFakeGRNumber, method_getTypeEncoding(m));
+            objc_registerClassPair(cls);
+        }
+    }
+    if (!cls) return nil;
+    id g = nil;
+    @try { g = [[cls alloc] initWithTarget:nil action:NULL]; } @catch (NSException *e) {}
+    if (!g) { @try { g = [[cls alloc] init]; } @catch (NSException *e) {} }
+    if (g) {
+        @try { [g setValue:@(UIGestureRecognizerStateEnded) forKey:@"state"]; } @catch (NSException *e) {}
+    }
+    return g;
+}
+
+static void fjProbeDumpHierOnce(NSString *prefix, NSInteger budget);
+
+static void fjProbeAutoTapProfileBar(void) {
+    if (sFJAutoTapDone) return;
+    sFJAutoTapDone = YES;
+    @try {
+        NSMutableArray<UIView *> *bars = [NSMutableArray array];
+        for (UIWindow *w in UIApplication.sharedApplication.windows) {
+            if (w.hidden || w.alpha <= 0.01) continue;
+            fjCollectCKPViews(w.rootViewController.view ?: w, 0, bars);
+        }
+        UIView *bar = nil;
+        for (UIView *v in bars) {
+            if (![v respondsToSelector:NSSelectorFromString(@"oneTapGesture:")]) continue;
+            if (!bar || v.frame.origin.y > bar.frame.origin.y) bar = v;
+        }
+        if (!bar) { fjRecord(@"[v10.4] 自动点按：未找到带 oneTapGesture 的 CKPView"); return; }
+        // 右下角『加好友』按钮位置（用户实测(322,785)命中该底栏）
+        CGFloat lx = bar.bounds.size.width - 71;
+        if (lx < 16) lx = bar.bounds.size.width * 0.82;
+        CGPoint local = CGPointMake(lx, bar.bounds.size.height * 0.5);
+        CGPoint winPt = [bar convertPoint:local toView:nil];
+        sFJAutoTapBar = bar;
+        sFJAutoTapWinPt = winPt;
+        fjRecord([NSString stringWithFormat:@"[v10.4] 自动点按底栏 bar=(%.0f,%.0f %.0fx%.0f) local=(%.0f,%.0f) win=(%.0f,%.0f)",
+                  bar.frame.origin.x, bar.frame.origin.y, bar.frame.size.width, bar.frame.size.height,
+                  local.x, local.y, winPt.x, winPt.y]);
+        id g = fjProbeMakeFakeTapGesture();
+        if (!g) { fjRecord(@"[v10.4] 自动点按：创建假手势失败"); return; }
+        SEL sel = NSSelectorFromString(@"oneTapGesture:");
+        fjRecord(@"[v10.4] 自动点按：调用 oneTapGesture: 开始");
+        ((void (*)(id, SEL, id))objc_msgSend)(bar, sel, g);
+        fjRecord(@"[v10.4] 自动点按：oneTapGesture: 返回");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            fjProbeDumpCKPInteresting(@"点按后");
+            fjProbeDumpAX(@"自动点按后");
+            fjProbeDumpHierOnce(@"点按后树", 55);
+        });
+    } @catch (NSException *e) {
+        fjRecord([NSString stringWithFormat:@"[v10.4] 自动点按异常: %@", e.reason]);
+    }
+}
+
 static NSString *fjProbeAXDesc(id e) {
     if (!e) return @"";
     @try {
@@ -616,23 +822,23 @@ static void fjProbeDumpClassNames(void) {
         if (!classes) return;
         numClasses = objc_getClassList(classes, numClasses);
         NSMutableArray<NSString *> *hits = [NSMutableArray array];
-        NSArray<NSString *> *keys = @[@"rpc", @"mtop", @"falcon", @"social", @"friend", @"ckp", @"bridge"];
-        for (int i = 0; i < numClasses && hits.count < 100; i++) {
+        // 【v10.4】资料页是 CK/Falcon 引擎：只看 CK*、*Worklet*、*Falcon* 相关类
+        for (int i = 0; i < numClasses && hits.count < 70; i++) {
             NSString *name = NSStringFromClass(classes[i]);
             if (name.length < 4) continue;
             if ([name hasPrefix:@"NS"] || [name hasPrefix:@"UI"] || [name hasPrefix:@"WK"] ||
                 [name hasPrefix:@"_"] || [name hasPrefix:@"CF"] || [name hasPrefix:@"PL"]) continue;
             NSString *low = name.lowercaseString;
-            for (NSString *k in keys) {
-                if ([low containsString:k]) { [hits addObject:name]; break; }
+            if ([name hasPrefix:@"CK"] || [low containsString:@"worklet"] || [low containsString:@"falcon"]) {
+                [hits addObject:name];
             }
         }
         free(classes);
         NSArray<NSString *> *sorted = [[NSSet setWithArray:hits].allObjects sortedArrayUsingSelector:@selector(compare:)];
-        fjRecord([NSString stringWithFormat:@"[v10.3] 相关类名 %lu 个", (unsigned long)sorted.count]);
+        fjRecord([NSString stringWithFormat:@"[v10.4] CK/Falcon 类名 %lu 个", (unsigned long)sorted.count]);
         for (NSUInteger i = 0; i < sorted.count; i += 4) {
             NSRange r = NSMakeRange(i, MIN(4, sorted.count - i));
-            fjRecord([NSString stringWithFormat:@"[类名] %@", [[sorted subarrayWithRange:r] componentsJoinedByString:@", "]]);
+            fjRecord([NSString stringWithFormat:@"[v10.4 类名] %@", [[sorted subarrayWithRange:r] componentsJoinedByString:@", "]]);
         }
     } @catch (NSException *e) {}
 }
@@ -674,8 +880,8 @@ static void fjProbeDumpHier(UIView *v, NSInteger depth, NSInteger *idx) {
     if (v.hidden || v.alpha <= 0.01) return;
     sFJProbeHierBudget--;
     (*idx)++;
-    NSMutableString *s = [NSMutableString stringWithFormat:@"[控件树 %ld] d=%ld %@(%.0f,%.0f,%.0fx%.0f)",
-                          (long)*idx, (long)depth, NSStringFromClass(v.class),
+    NSMutableString *s = [NSMutableString stringWithFormat:@"[%@ %ld] d=%ld %@(%.0f,%.0f,%.0fx%.0f)",
+                          sFJHierPrefix, (long)*idx, (long)depth, NSStringFromClass(v.class),
                           v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height];
     if ([v isKindOfClass:UILabel.class] && ((UILabel *)v).text.length) {
         NSString *t = ((UILabel *)v).text; t = [t stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
@@ -696,6 +902,21 @@ static void fjProbeDumpHier(UIView *v, NSInteger depth, NSInteger *idx) {
 }
 static BOOL sFJHierDumped = NO;
 static NSString *sFJHierDumpedVC = nil;
+
+static void fjProbeDumpHierOnce(NSString *prefix, NSInteger budget) {
+    @try {
+        UIWindow *w = fjKeyWindow();
+        if (!w) return;
+        NSString *old = sFJHierPrefix;
+        sFJHierPrefix = prefix ?: @"控件树";
+        sFJProbeHierBudget = budget;
+        NSInteger idx = 0;
+        fjRecord([NSString stringWithFormat:@"[v10.4] 开始 dump %@ (budget=%ld)", sFJHierPrefix, (long)budget]);
+        fjProbeDumpHier(w.rootViewController.view ?: w, 0, &idx);
+        fjRecord([NSString stringWithFormat:@"[v10.4] %@ dump 完成 共%ld个节点", sFJHierPrefix, (long)idx]);
+        sFJHierPrefix = old;
+    } @catch (NSException *e) {}
+}
 
 static void fjProbeCollectWebViews(UIView *view, NSMutableArray *out) {
     if (!view || out.count >= 6) return;
@@ -777,19 +998,28 @@ static void fjProbeSnapshotProfile(void) {
             if (!sFJHierDumped || ![vcn isEqualToString:sFJHierDumpedVC]) {
                 sFJHierDumped = YES;
                 sFJHierDumpedVC = [vcn copy];
-                fjRecord([NSString stringWithFormat:@"[v10.3] 开始 dump 控件树 VC=%@", vcn]);
+                fjRecord([NSString stringWithFormat:@"[v10.4] 开始 dump 控件树 VC=%@", vcn]);
                 sFJProbeHierBudget = 130;
                 NSInteger idx = 0;
                 UIView *root = w.rootViewController.view ?: w;
                 fjProbeDumpHier(root, 0, &idx);
-                fjRecord([NSString stringWithFormat:@"[v10.3] 控件树 dump 完成 共%ld个节点", (long)idx]);
-                // 【v10.3】资料页是 Falcon 自绘引擎：额外 dump 手势 target/action 和无障碍树
+                fjRecord([NSString stringWithFormat:@"[v10.4] 控件树 dump 完成 共%ld个节点", (long)idx]);
                 if (!sFJGestureDumped) {
                     sFJGestureDumped = YES;
                     fjProbeDumpGestures();
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        fjProbeDumpAX(@"资料页");
-                    });
+                }
+                // 【v10.4】资料页 Falcon 引擎：dump CKPView 事件 ivar + 方法名，并安排自动调用原生手势 handler
+                if ([vcn containsString:@"B2H"] || fjProfilePageVisible()) {
+                    fjProbeDumpCKPInteresting(@"进入资料页");
+                    fjProbeDumpMethods(@"CKPView", @[@"tap", @"click", @"event", @"action", @"handler", @"gesture", @"dispatch", @"invoke", @"rpc"], 30);
+                    fjProbeDumpMethods(@"CKFalconPageView", @[@"event", @"gesture", @"tap", @"click", @"js", @"eval", @"engine", @"handler", @"rpc"], 30);
+                    if (!sFJAutoTapScheduled) {
+                        sFJAutoTapScheduled = YES;
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            if (!sFJProfileProbeOn) return;
+                            fjProbeAutoTapProfileBar();
+                        });
+                    }
                 }
             }
         }
@@ -824,6 +1054,21 @@ static void fjProbeSnapshotProfile(void) {
     }
 }
 
+static void fjHookedOneTapGesture(id self, SEL _cmd, id gesture) {
+    @try {
+        NSString *gcn = gesture ? NSStringFromClass([gesture class]) : @"nil";
+        CGPoint gp = CGPointZero;
+        if (gesture && [gesture respondsToSelector:@selector(locationInView:)]) {
+            gp = ((CGPoint (*)(id, SEL, id))objc_msgSend)(gesture, @selector(locationInView:), nil);
+        }
+        UIView *v = [self isKindOfClass:UIView.class] ? (UIView *)self : nil;
+        fjRecord([NSString stringWithFormat:@"[v10.4] oneTapGesture 触发 v=%@(%.0f,%.0f %.0fx%.0f) g=%@ pt=(%.0f,%.0f)",
+                  NSStringFromClass([self class]), v ? v.frame.origin.x : 0, v ? v.frame.origin.y : 0,
+                  v ? v.frame.size.width : 0, v ? v.frame.size.height : 0, gcn, gp.x, gp.y]);
+    } @catch (NSException *e) {}
+    if (sFJOrigOneTap) ((void (*)(id, SEL, id))sFJOrigOneTap)(self, _cmd, gesture);
+}
+
 static void fjProbeStartProfileProbe(NSString *reason) {
     if (sFJProfileProbeOn) return;
     sFJProfileProbeOn = YES;
@@ -835,11 +1080,17 @@ static void fjProbeStartProfileProbe(NSString *reason) {
     sFJAXTryCount = 0;
     sFJAXAfterTapDumped = NO;
     sFJGestureDumped = NO;
-    fjRecord([NSString stringWithFormat:@"[v10.3-probe] 检测到进入资料页(%@)，开始快照+无障碍树取证", reason ?: @"?"]);
-    // 【v10.3】枚举可能相关的内部类名 + Falcon 页面类 ivar，供下一轮定位 RPC 通道
+    sFJAutoTapScheduled = NO;
+    sFJAutoTapDone = NO;
+    sFJAutoTapBar = nil;
+    fjRecord([NSString stringWithFormat:@"[v10.4-probe] 检测到资料页(%@)，开始取证+自动触发原生手势", reason ?: @"?"]);
+    // 确保 hook 到 CKPView.oneTapGesture:
+    Class ckpCls = NSClassFromString(@"CKPView");
+    if (ckpCls && !sFJOrigOneTap) {
+        fjHook(ckpCls, NSSelectorFromString(@"oneTapGesture:"), (IMP)fjHookedOneTapGesture, &sFJOrigOneTap);
+    }
+    // 【v10.4】CK/Falcon 类名 + Falcon 页面类 ivar
     fjProbeDumpClassNames();
-    fjProbeDumpIvarList(@"B2HPageViewController");
-    fjProbeDumpIvarList(@"B2HPageView");
     fjProbeDumpIvarList(@"CKFalconPageView");
     fjProbeDumpIvarList(@"CKPView");
     if (sFJProfileTimer) { dispatch_source_cancel(sFJProfileTimer); sFJProfileTimer = nil; }
@@ -850,13 +1101,10 @@ static void fjProbeStartProfileProbe(NSString *reason) {
         sFJProfileProbeTicks++;
         if (sFJProfileProbeTicks > 18) {
             if (sFJProfileTimer) { dispatch_source_cancel(sFJProfileTimer); sFJProfileTimer = nil; }
-            if (!sFJAXActivated) fjRecord(@"[v10.3] 快照结束，仍未从无障碍树找到『加好友』按钮");
-            fjRecord(@"[v10.3-probe] 资料页快照结束（18次）");
+            fjRecord(@"[v10.4-probe] 资料页快照结束（18次）");
             return;
         }
         fjProbeSnapshotProfile();
-        // 【v10.3】资料页渲染约 2 秒后，每轮尝试从无障碍树找『加好友』并 accessibilityActivate（只激活一次）
-        if (sFJProfileProbeTicks >= 2) fjProbeTryAXActivate();
     });
     dispatch_resume(sFJProfileTimer);
 }
@@ -870,6 +1118,10 @@ static void fjHookedSendEvent(id self, SEL _cmd, UIEvent *ev) {
                 if (t.phase == UITouchPhaseEnded) {
                     CGPoint pt = [t locationInView:nil];
                     UIView *v = t.view;
+                    if (!v && [self isKindOfClass:UIWindow.class]) {
+                        // Ended 阶段 t.view 可能已清空：用 hitTest 补一次
+                        @try { v = [(UIWindow *)self hitTest:[t locationInView:(UIWindow *)self] withEvent:ev]; } @catch (NSException *e) {}
+                    }
                     NSString *chain = fjProbeShortChain(v);
                     sFJProbeTapLogCount++;
                     fjRecord([NSString stringWithFormat:@"[点击定位] (%.0f,%.0f) %@",
@@ -917,6 +1169,10 @@ static void fjStartNetLogTimer(void) {
     dispatch_source_set_timer(sFJNetLogTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                               (uint64_t)(1.2 * NSEC_PER_SEC), (uint64_t)(0.2 * NSEC_PER_SEC));
     dispatch_source_set_event_handler(sFJNetLogTimer, ^{
+        // 【v10.4】轮询识别资料页：不依赖 pushWindow 消息/URL 变化，窗口里出现 CKFalconPageView 才启动
+        if (!sFJProfileProbeOn && fjProfilePageVisible()) {
+            fjProbeStartProfileProbe(@"轮询检测到CKFalcon资料页");
+        }
         id webview = fjWebViewForBridge(sFJCurrentBridge);
         if (!webview) return;
         NSString *js = @"(function(){try{var a=window.__fjNetLogs||[];if(!a.length)return '';window.__fjNetLogs=[];return JSON.stringify(a);}catch(e){return '';}})()";
@@ -949,7 +1205,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
     sFJProbeHitCount = 0;
-    fjRecord(@"[v10.3-probe] 已锁定对方：请①点森林页『加好友』②进资料页后点右下角『加好友』（本版会自动尝试无障碍激活+抓请求）");
+    fjRecord(@"[v10.4-probe] 已锁定对方：请点森林页『加好友』→进资料页后本版会自动触发右下角『加好友』手势（并抓包）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -1794,7 +2050,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·抓包 v10.3-probe";
+    title.text = @"🎯 加好友·抓包 v10.4-probe";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -2088,6 +2344,12 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
 static void fjDTViewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (origFJDTVDA) origFJDTVDA(self, _cmd, animated);
     fjAddButton(self);
+    @try {
+        NSString *cn = NSStringFromClass([self class]);
+        if ([cn containsString:@"B2HPageViewController"]) {
+            fjProbeStartProfileProbe(@"B2H viewDidAppear");
+        }
+    } @catch (NSException *e) {}
 }
 
 static id fjTransformResponseData(id self, SEL _cmd, id value) {
@@ -2224,9 +2486,6 @@ static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
                 [rawMsg rangeOfString:@"stranger_to_profile"].location != NSNotFound) {
                 fjProbeStartProfileProbe(@"pushWindow profile");
             }
-            if (![urlStr containsString:@"friendHome.html"] && [urlStr rangeOfString:@"alipay.com"].location != NSNotFound) {
-                fjProbeStartProfileProbe(@"页面URL变化");
-            }
         } @catch (NSException *e) {}
         // 【v7.0-probe】进入对方森林页后，开启 DOM/点击取证
         if (sFJTargetLocked && sFJPendingShareId.length &&
@@ -2270,7 +2529,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友抓包版 v10.3-probe 已加载（资料页无障碍树自动激活+手势target+网络全入口抓包）");
+        fjRecord(@"🚀 加好友抓包版 v10.4-probe 已加载（Falcon 资料页原生手势自动触发 oneTapGesture + 事件信息取证）");
 
         // 【v10.0-probe】不再注入触摸，也不再 hook hitTest（v9.3 的那行安装已移除，源码保留备查）
 
@@ -2302,6 +2561,9 @@ static void fjInstall(void) {
         }
         // 【v10.1-probe】被动记录用户在资料页的点击位置/控件（不拦截、不修改事件）
         fjHook([UIWindow class], @selector(sendEvent:), (IMP)fjHookedSendEvent, &sFJOrigSendEvent);
+        // 【v10.4-probe】hook Falcon 底栏原生手势处理入口 CKPView.oneTapGesture:
+        Class ckpCls0 = NSClassFromString(@"CKPView");
+        if (ckpCls0) fjHook(ckpCls0, NSSelectorFromString(@"oneTapGesture:"), (IMP)fjHookedOneTapGesture, &sFJOrigOneTap);
         fjStartNetLogTimer();
 
         // App 激活时延迟挂按钮
@@ -2347,6 +2609,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v10.3-probe installed (Falcon accessibility activation + gestures + full net sniffer).");
+        NSLog(@"[FriendJump] v10.4-probe installed (Falcon native oneTapGesture auto trigger + event introspection).");
     }
 }
