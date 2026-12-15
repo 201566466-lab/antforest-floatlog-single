@@ -57,6 +57,9 @@ static NSTimeInterval sFJPendingAt = 0;    // 记录时间（超过窗口失效�
 static NSMutableSet<NSString *> *sFJJumpedKeys = nil; // 已跳转去重（userId+shareId）
 static BOOL sFJFriendFound = NO;           // 是否在回包里确认「已是好友(isMyFriend=1)」
 static NSString *sFJAutoJumpedFor = nil;   // 【v10.7】已安排自动跳对方森林的 userId（每个目标只自动跳一次）
+static BOOL sFJPopProfileRetried = NO;     // 【v10.9】退出资料页重试标记（移到全局，供会话清理重置）
+static NSString *sFJFinishedUid = nil;     // 【v10.9】已完成并清理的 userId，防止旧森林页消息把会话重新锁回来
+static NSString *sFJFinishedShareId = nil; // 【v10.9】已完成并清理的 shareId，忽略旧页面重复的 BridgeURL
 static id sFJCurrentBridge = nil;          // 最近活跃的 bridge（用于精准定位当前 webview 注入）
 static BOOL sFJTargetLocked = NO;          // 目标是否已锁定。锁定后任何回包/URL 都不得覆盖，直到新扫码会话
 
@@ -1332,6 +1335,58 @@ static void fjStopStage1Timer(void) {
     if (sFJStage1Timer) { dispatch_source_cancel(sFJStage1Timer); sFJStage1Timer = nil; }
 }
 
+// 【v10.9】彻底清理一次扫码会话的所有一次性状态。
+// 用户反馈“第一次加成功，第二次扫码就不再加了”：资料页探针 sFJProfileProbeOn 等标志在成功后会残留，
+// 第二次进入资料页时 fjProbeStartProfileProbe 直接 return，自动点按/收尾跳转都不会再跑。
+// 成功跳转后、换新目标、新分享码落地时都会调用本函数，保证每次扫码从干净状态开始。
+static void fjCleanupSessionState(BOOL clearTarget) {
+    fjStopStage1Timer();
+    fjResetProfileProbeState();   // 停资料页定时器/收尾监控，清 AX/自动点按/点击计数
+    fjStopAddTimer();
+    sFJProbeShareId = nil;
+    sFJProbeClickHookInstalled = NO;
+    sFJProbeHitCount = 0;
+    if (sFJProbeOps) [sFJProbeOps removeAllObjects];
+    sFJAutoJumpedFor = nil;
+    sFJFriendFound = NO;
+    sFJAutoAddDoneFor = nil;
+    sFJNativeAddDoneFor = nil;
+    sFJStage1At = 0;
+    sFJRealTapCount = 0;
+    sFJPopProfileRetried = NO;
+    sFJLastHookInstallAt = 0;   // 允许新页面立即重装 H5 抓包 hook
+    if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
+    @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeAllObjects]; }
+    if (clearTarget) {
+        sFJFinishedUid = [sFJPendingUserId copy];
+        sFJFinishedShareId = [sFJPendingShareId copy];
+        sFJPendingUserId = nil;
+        sFJPendingShareId = nil;
+        sFJPendingHomeURL = nil;
+        sFJPendingAt = 0;
+        sFJTargetLocked = NO;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{ fjRefreshButtonLook(); });
+}
+
+// 【v10.9】成功跳进对方森林后延迟清理本次会话（等资料页退出后再清，避免定时器又把资料页识别成进行中）
+static void fjSchedulePostSuccessCleanup(NSString *uid) {
+    if (!uid.length) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (![uid isEqualToString:sFJPendingUserId]) return;
+        if (fjProfilePageVisible()) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (![uid isEqualToString:sFJPendingUserId]) return;
+                fjRecord([NSString stringWithFormat:@"[v10.9] 本次加好友流程完成，已清除会话缓存 userId=%@", uid]);
+                fjCleanupSessionState(YES);
+            });
+            return;
+        }
+        fjRecord([NSString stringWithFormat:@"[v10.9] 本次加好友流程完成，已清除会话缓存 userId=%@", uid]);
+        fjCleanupSessionState(YES);
+    });
+}
+
 static NSString *fjStage1ClickJS(void) {
     return @"(function(){try{"
     @"if(window.__fjStage1At&&Date.now()-window.__fjStage1At<5000)return 'WAIT';"
@@ -1406,6 +1461,9 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     if (!bridge || !shareId.length) return;
     if ([shareId isEqualToString:sFJProbeShareId]) return; // 同一次扫码只探测一次
     sFJProbeShareId = shareId;
+    sFJAutoJumpedFor = nil;   // 【v10.9】新会话允许再次自动跳对方森林
+    if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
+    @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeAllObjects]; }
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
     sFJProbeHitCount = 0;
@@ -2028,6 +2086,27 @@ static NSString *fjQueryValue(NSString *urlStr, NSString *key) {
     return nil;
 }
 
+// 【v10.9】扫码落地页(home.html?source=fxyoushangjiao&shareId=xxx)：shareId 变化即视为新会话，
+// 不论 viewDidAppear 是否因页面复用没触发，都彻底清理上一次会话的状态。
+static void fjHandleScanLandingURL(NSString *urlStr) {
+    if (!urlStr.length) return;
+    if (!([urlStr containsString:@"fxyoushangjiao"] && [urlStr containsString:@"home.html"])) return;
+    NSString *sid = fjQueryValue(urlStr, @"shareId");
+    if (!sid.length) return;
+    // 【v10.9】已完成会话的旧页面还会继续发 BridgeURL，忽略它，别把刚清掉的会话重新锁回来
+    if (sFJFinishedShareId.length && [sid isEqualToString:sFJFinishedShareId]) return;
+    if (![sid isEqualToString:sFJPendingShareId]) {
+        fjCleanupSessionState(YES);
+        sFJFinishedUid = nil;
+        sFJFinishedShareId = nil;
+        sFJPendingShareId = sid;
+        sFJPendingAt = [[NSDate date] timeIntervalSince1970];
+        fjRecord([NSString stringWithFormat:@"[扫码] 新会话 shareId=%@，已清除上次会话缓存，等待锁定对方", sid]);
+    } else {
+        sFJPendingAt = [[NSDate date] timeIntervalSince1970];
+    }
+}
+
 // 当前页面是否已经是「对方的」friendHome 森林页
 static BOOL fjAlreadyOnFriendHome(NSString *urlStr, NSString *friendId) {
     if (!urlStr || !friendId.length) return NO;
@@ -2056,11 +2135,16 @@ static void fjUpdateTargetFromPageURL(NSString *urlStr) {
     if (![urlStr containsString:@"fxyoushangjiao"]) return; // 必须分享码场景，排除普通好友森林/收能量
     NSString *uid = fjQueryValue(urlStr, @"userId");
     if (!uid.length) return;
+    // 【v10.9】已完成的旧森林页消息不再重新锁定（等新扫码会话的 landing 清掉 finished 标记）
+    if (!sFJTargetLocked && sFJFinishedUid.length && [uid isEqualToString:sFJFinishedUid]) return;
     if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
     if (![uid isEqualToString:sFJPendingUserId]) {
+        // 【v10.9】换目标：先清掉上一次资料页/自动点按/自动跳转等一次性状态，避免第二次扫码残留
+        fjCleanupSessionState(NO);
+        sFJFinishedUid = nil;
+        sFJFinishedShareId = nil;
         sFJPendingUserId = uid;
         sFJFriendFound = NO;
-        @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeAllObjects]; } // 换人后允许重新跳
         fjRecord([NSString stringWithFormat:@"[目标] 🎯 锁定对方 userId=%@（等你点按钮再跳）", uid]);
         // 【v6.5】只把按钮变绿提示"可以点了"，绝不自动跳 —— 扫码时好友往往还没加上
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2130,7 +2214,7 @@ static id fjWebViewForBridge(id bridge) {
 }
 
 // 【v10.5】在资料页直接点绿色箭头跳森林时：先退回资料页，再让森林 H5 pushWindow
-static BOOL sFJPopProfileRetried = NO;
+// 【v10.9】sFJPopProfileRetried 声明移到全局（见顶部），便于会话清理重置
 
 static UIViewController *fjFindProfileVC(UIViewController *vc, NSInteger depth) {
     if (!vc || depth > 10) return nil;
@@ -2270,6 +2354,8 @@ static void fjJumpToFriendHome(void) {
     ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(webview, evaluate, js, nil);
     @synchronized (sFJJumpedKeys) { [sFJJumpedKeys addObject:key]; }
     fjRecord([NSString stringWithFormat:@"[跳转] ✅ 已跳转对方森林 userId=%@ shareId=%@", friendId, shareId ?: @"(无)"]);
+    // 【v10.9】本次流程成功：稍后清除本次会话缓存（资料页探针/AX/自动点按/去重等），第二次扫码可正常自动加
+    fjSchedulePostSuccessCleanup(friendId);
     // 【v8.1】跳转后新页面重载，"加好友"按钮才渲染出来 → 重启轮询确保能覆盖这一刻
     // （若已点过，fjStartAddTimer 内部会识别去重标记直接不启动）
     if (fjAutoAddEnabled()) fjStartAddTimer(friendId);
@@ -2326,7 +2412,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·自动 v10.8-probe";
+    title.text = @"🎯 加好友·自动 v10.9-probe";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -2585,35 +2671,8 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
     @try {
         NSURL *url = fjURLFromController(self);
         NSString *urlStr = url.absoluteString;
-        // 识别蚂蚁森林分享码落地页 home.html?source=fxyoushangjiao&shareId=xxx
-        if ([urlStr containsString:@"fxyoushangjiao"] && [urlStr containsString:@"home.html"]) {
-            NSString *sid = fjQueryValue(urlStr, @"shareId");
-            if (sid.length) {
-                // 【v4.3】新一次扫码：只有 shareId 真的变了才清空旧目标，避免把本次目标误清
-                if (![sid isEqualToString:sFJPendingShareId]) {
-                    sFJPendingUserId = nil;
-                    sFJPendingHomeURL = nil;
-                    sFJFriendFound = NO;
-                    sFJTargetLocked = NO;
-                    // 【v8.1】新会话：停掉上一次未完成的自动加轮询，重置去重，清除旧页面的 JS 点击标记
-                    fjStopAddTimer();
-                    sFJAutoAddDoneFor = nil;
-                    sFJNativeAddDoneFor = nil;
-                    sFJStage1At = 0;
-                    sFJRealTapCount = 0;   // 【v9.0】新会话重置真实触摸计数
-                    sFJProbeShareId = nil;
-                    sFJProbeClickHookInstalled = NO;
-                    sFJAutoJumpedFor = nil;   // 【v10.7】新会话允许自动跳转一次
-                    fjStopStage1Timer();   // 【v10.5】新会话停掉上一次的森林页自动跳转
-                    fjResetProfileProbeState();   // 【v10.6】新会话同时清掉上一次的资料页探针状态
-                    if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
-                    @synchronized (sFJJumpedKeys) { [sFJJumpedKeys removeAllObjects]; }
-                    fjRecord([NSString stringWithFormat:@"[扫码] 新会话 shareId=%@，等待锁定对方", sid]);
-                }
-                sFJPendingShareId = sid;
-                sFJPendingAt = [[NSDate date] timeIntervalSince1970];
-            }
-        }
+        // 【v10.9】统一由落地页 helper 识别新扫码会话（shareId 变化即彻底清缓存）
+        fjHandleScanLandingURL(urlStr);
         // 【v4.3】严格从当前页面 URL 锁定分享码对象（不碰收能量回包）
         fjUpdateTargetFromPageURL(urlStr);
     } @catch (NSException *e) {}
@@ -2763,6 +2822,8 @@ static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
     sFJCurrentBridge = self;
     @try {
         NSString *urlStr = fjStringify(url);
+        // 【v10.9】页面复用导致 viewDidAppear 没触发时，靠 BridgeURL 也能识别新扫码并清缓存
+        fjHandleScanLandingURL(urlStr);
         // 【v4.3】BridgeURL 是当前打开的页面 URL，可靠；走严格函数（带 fxyoushangjiao 约束）
         fjUpdateTargetFromPageURL(urlStr);
         // msgStr 里可能含多个 pushWindow（含收能量遍历），不从中抓 userId，避免污染目标
@@ -2823,7 +2884,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v10.8-probe 已加载（资料页加好友完成后自动进对方森林，兼容验证弹窗）");
+        fjRecord(@"🚀 加好友插件 v10.9-probe 已加载（成功/换目标自动清理会话缓存，连续扫码都可自动加）");
 
         // 【v10.0-probe】不再注入触摸，也不再 hook hitTest（v9.3 的那行安装已移除，源码保留备查）
 
@@ -2903,6 +2964,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v10.8-probe installed (post-tap auto enter forest watch).");
+        NSLog(@"[FriendJump] v10.9-probe installed (session state auto cleanup after success).");
     }
 }
