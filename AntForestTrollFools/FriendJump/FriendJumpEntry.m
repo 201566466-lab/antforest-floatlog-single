@@ -430,7 +430,11 @@ static void fjProbeSnapshotProfile(void) {
         for (NSUInteger i = 0; i < webviews.count; i++) {
             id wv = webviews[i];
             NSString *u = @"";
-            @try { u = [wv valueForKey:@"URL"].absoluteString ?: @""; } @catch (NSException *e) {}
+            @try {
+                id uobj = [wv valueForKey:@"URL"];
+                if ([uobj isKindOfClass:NSURL.class]) u = ((NSURL *)uobj).absoluteString ?: @"";
+                else if ([uobj isKindOfClass:NSString.class]) u = (NSString *)uobj;
+            } @catch (NSException *e) {}
             [lines addObject:[NSString stringWithFormat:@"webview[%lu] url=%@", (unsigned long)i, [u substringToIndex:MIN(u.length, 160)]]];
             SEL evaluate = @selector(evaluateJavaScript:completionHandler:);
             if ([wv respondsToSelector:evaluate]) {
@@ -482,7 +486,7 @@ static void fjHookedSendEvent(id self, SEL _cmd, UIEvent *ev) {
             NSSet *ts = [ev allTouches];
             for (UITouch *t in ts) {
                 if (t.phase == UITouchPhaseEnded) {
-                    CGPoint pt = [t locationInWindow];
+                    CGPoint pt = [t locationInView:nil];
                     UIView *v = t.view;
                     NSString *chain = fjProbeViewText(v);
                     if (!chain.length && v.superview) chain = fjProbeViewText(v.superview);
