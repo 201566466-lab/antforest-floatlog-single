@@ -56,6 +56,7 @@ static NSString *sFJPendingHomeURL = nil;  // 【v4.3】支付宝自己拼好的
 static NSTimeInterval sFJPendingAt = 0;    // 记录时间（超过窗口失效）
 static NSMutableSet<NSString *> *sFJJumpedKeys = nil; // 已跳转去重（userId+shareId）
 static BOOL sFJFriendFound = NO;           // 是否在回包里确认「已是好友(isMyFriend=1)」
+static NSString *sFJAutoJumpedFor = nil;   // 【v10.7】已安排自动跳对方森林的 userId（每个目标只自动跳一次）
 static id sFJCurrentBridge = nil;          // 最近活跃的 bridge（用于精准定位当前 webview 注入）
 static BOOL sFJTargetLocked = NO;          // 目标是否已锁定。锁定后任何回包/URL 都不得覆盖，直到新扫码会话
 
@@ -413,19 +414,25 @@ static BOOL fjViewTreeContainsClass(UIView *v, Class cls, NSInteger depth) {
 
 // 资料页是否可见：顶层 VC 是 B2HPageViewController 或窗口里出现 CKFalconPageView。
 // 注意不能用“页面URL变化”判断——进对方森林 H5(friendHome.html) 时 URL 也会变，会提前误触发。
+// 【v10.7】递归检查 VC 树（含 childViewControllers / presentedViewController）是否含某类名。
+// 资料页 B2HPageViewController 常被 push 在子控制器里，只查 presentedViewController 会漏判，
+// 导致森林页阶段1以为还没进资料页而重复点击『加好友』，资料页被 pushWindow 刷新两次。
+static BOOL fjVCContainsClass(UIViewController *vc, NSString *clsName, NSInteger depth) {
+    if (!vc || !clsName.length || depth > 10) return NO;
+    if ([NSStringFromClass(vc.class) containsString:clsName]) return YES;
+    for (UIViewController *c in vc.childViewControllers) {
+        if (fjVCContainsClass(c, clsName, depth + 1)) return YES;
+    }
+    if (vc.presentedViewController) return fjVCContainsClass(vc.presentedViewController, clsName, depth + 1);
+    return NO;
+}
+
 static BOOL fjProfilePageVisible(void) {
     @try {
         Class falcon = NSClassFromString(@"CKFalconPageView");
         for (UIWindow *w in UIApplication.sharedApplication.windows) {
             if (w.hidden || w.alpha <= 0.01) continue;
-            UIViewController *vc = w.rootViewController;
-            int depth = 0;
-            while (vc && depth < 8) {
-                NSString *cn = NSStringFromClass(vc.class);
-                if ([cn containsString:@"B2HPageViewController"]) return YES;
-                if (vc.presentedViewController) { vc = vc.presentedViewController; depth++; continue; }
-                break;
-            }
+            if (fjVCContainsClass(w.rootViewController, @"B2HPageViewController", 0)) return YES;
             if (falcon) {
                 UIView *root = w.rootViewController.view ?: w;
                 if (fjViewTreeContainsClass(root, falcon, 0)) return YES;
@@ -1228,7 +1235,7 @@ static void fjStopStage1Timer(void) {
 
 static NSString *fjStage1ClickJS(void) {
     return @"(function(){try{"
-    @"if(window.__fjStage1At&&Date.now()-window.__fjStage1At<2600)return 'WAIT';"
+    @"if(window.__fjStage1At&&Date.now()-window.__fjStage1At<5000)return 'WAIT';"
     @"function vis(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0;}"
     @"var b=document.querySelector('[class*=\"addFriendAction\"]');"
     @"if(!b)b=document.querySelector('[role=\"button\"][aria-label=\"加好友\"]');"
@@ -1269,8 +1276,8 @@ static void fjRestartStage1AutoJump(id bridge) {
             if (!sFJProfileProbeOn && !fjProfilePageVisible()) fjRecord(@"[v10.5] 森林页自动跳转等待超时（可手动点加好友）");
             return;
         }
-        if (fjProfilePageVisible()) {
-            fjRecord([NSString stringWithFormat:@"[v10.6] ✅ 已自动进入资料页（森林页跳转成功，第%.0fs）", sFJStage1Ticks * 1.2]);
+        if (sFJProfileProbeOn || fjProfilePageVisible()) {
+            fjRecord([NSString stringWithFormat:@"[v10.7] ✅ 已自动进入资料页（森林页跳转成功，第%.0fs）", sFJStage1Ticks * 1.2]);
             fjStopStage1Timer();
             return;
         }
@@ -2026,21 +2033,36 @@ static id fjWebViewForBridge(id bridge) {
 // 【v10.5】在资料页直接点绿色箭头跳森林时：先退回资料页，再让森林 H5 pushWindow
 static BOOL sFJPopProfileRetried = NO;
 
+static UIViewController *fjFindProfileVC(UIViewController *vc, NSInteger depth) {
+    if (!vc || depth > 10) return nil;
+    if ([NSStringFromClass(vc.class) containsString:@"B2HPageViewController"]) return vc;
+    for (UIViewController *c in vc.childViewControllers) {
+        UIViewController *r = fjFindProfileVC(c, depth + 1);
+        if (r) return r;
+    }
+    if (vc.presentedViewController) return fjFindProfileVC(vc.presentedViewController, depth + 1);
+    return nil;
+}
+
 static void fjPopProfilePage(void) {
     @try {
         UIWindow *win = fjKeyWindow();
-        UIViewController *top = win.rootViewController;
-        while (top.presentedViewController) top = top.presentedViewController;
-        if ([top isKindOfClass:UINavigationController.class]) {
-            UIViewController *navTop = ((UINavigationController *)top).topViewController;
-            if (navTop) top = navTop;
-        }
-        NSString *cn = NSStringFromClass(top.class);
+        UIViewController *b2h = fjFindProfileVC(win.rootViewController, 0);
+        NSString *cn = b2h ? NSStringFromClass(b2h.class) : @"nil";
         fjRecord([NSString stringWithFormat:@"[跳转] 当前在资料页(%@)，先退出资料页", cn]);
-        if (top.navigationController) {
-            [top.navigationController popViewControllerAnimated:NO];
-        } else if (top.presentingViewController) {
-            [top.presentingViewController dismissViewControllerAnimated:NO completion:nil];
+        // 【v10.7】B2H 可能挂在导航栈里、也可能被 present：沿 parent 链逐级找可 pop/dismiss 的入口
+        UIViewController *cur = b2h;
+        for (int i = 0; i < 6 && cur; i++) {
+            if (cur.navigationController) {
+                [cur.navigationController popViewControllerAnimated:NO];
+                return;
+            }
+            UIViewController *pv = cur.presentingViewController;
+            if (pv && pv != cur) {
+                [pv dismissViewControllerAnimated:NO completion:nil];
+                return;
+            }
+            cur = cur.parentViewController;
         }
     } @catch (NSException *e) {}
 }
@@ -2205,7 +2227,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·自动 v10.6-probe";
+    title.text = @"🎯 加好友·自动 v10.7-probe";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -2482,6 +2504,7 @@ static void fjViewDidAppear(id self, SEL _cmd, BOOL animated) {
                     sFJRealTapCount = 0;   // 【v9.0】新会话重置真实触摸计数
                     sFJProbeShareId = nil;
                     sFJProbeClickHookInstalled = NO;
+                    sFJAutoJumpedFor = nil;   // 【v10.7】新会话允许自动跳转一次
                     fjStopStage1Timer();   // 【v10.5】新会话停掉上一次的森林页自动跳转
                     fjResetProfileProbeState();   // 【v10.6】新会话同时清掉上一次的资料页探针状态
                     if (!sFJJumpedKeys) sFJJumpedKeys = [NSMutableSet set];
@@ -2521,12 +2544,27 @@ static id fjTransformResponseData(id self, SEL _cmd, id value) {
             if (!sFJFriendFound) {
                 sFJFriendFound = YES;
                 fjRecord([NSString stringWithFormat:@"[好友] ✅ 目标 %@ 已是好友，可以点按钮进森林了", sFJPendingUserId]);
+                // 【v10.7】加好友成功（或已是好友）后自动跳对方蚂蚁森林；悬浮绿色按钮仍保留可手动点
+                NSString *uidNow = [sFJPendingUserId copy];
+                BOOL needAutoJump = (fjAutoAddEnabled() && !(sFJAutoJumpedFor && [sFJAutoJumpedFor isEqualToString:uidNow]));
+                if (needAutoJump) {
+                    sFJAutoJumpedFor = uidNow;
+                    fjStopStage1Timer();
+                    fjRecord(@"[v10.7] 好友已加上，1.2s 后自动进入对方蚂蚁森林");
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     fjRefreshButtonLook();
-                    fjToast(@"好友已加上 ✅ 点绿色箭头进对方森林");
+                    fjToast(needAutoJump ? @"好友已加上 ✅ 正在进入对方森林…" : @"好友已加上 ✅ 点绿色箭头进对方森林");
                     UINotificationFeedbackGenerator *n = [[UINotificationFeedbackGenerator alloc] init];
                     [n notificationOccurred:UINotificationFeedbackTypeSuccess];
                 });
+                if (needAutoJump) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (![uidNow isEqualToString:sFJPendingUserId]) return;
+                        if (!fjAutoAddEnabled()) return;
+                        fjJumpToFriendHome();
+                    });
+                }
             }
         }
     } @catch (NSException *e) {}
@@ -2686,7 +2724,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v10.6-probe 已加载（修复森林页不自动点加好友：新会话重置资料页探针）");
+        fjRecord(@"🚀 加好友插件 v10.7-probe 已加载（资料页只刷新一次 + 加好友成功自动进对方森林）");
 
         // 【v10.0-probe】不再注入触摸，也不再 hook hitTest（v9.3 的那行安装已移除，源码保留备查）
 
@@ -2766,6 +2804,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v10.6-probe installed (forest-page auto jump state reset fix).");
+        NSLog(@"[FriendJump] v10.7-probe installed (single profile push + auto enter forest after add).");
     }
 }
