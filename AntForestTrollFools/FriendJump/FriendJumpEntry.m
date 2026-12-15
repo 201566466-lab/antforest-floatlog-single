@@ -375,6 +375,297 @@ static NSString *fjProbeShortChain(UIView *v) {
     return s;
 }
 
+// 【v10.3-probe】资料页是 Falcon(CK) 自绘引擎（B2HPageViewController + CKFalconPageView + CKPView），
+// 没有 UIButton/UIControl、也没有 WKWebView，所以前几版的 DOM/hitTest 都找不到按钮。
+// 自绘引擎通常会把按钮挂到无障碍树上（UIAccessibilityElement），这里遍历无障碍树并尝试 accessibilityActivate。
+static NSInteger sFJAXLogCount = 0;
+static NSInteger sFJAXTryCount = 0;
+static BOOL sFJAXActivated = NO;
+static BOOL sFJAXAfterTapDumped = NO;
+static BOOL sFJGestureDumped = NO;
+static BOOL sFJClassNamesDumped = NO;
+
+static NSString *fjProbeAXDesc(id e) {
+    if (!e) return @"";
+    @try {
+        NSString *cls = NSStringFromClass([e class]);
+        NSString *label = nil;
+        NSString *ident = nil;
+        CGRect fr = CGRectZero;
+        UIAccessibilityTraits traits = 0;
+        if ([e respondsToSelector:@selector(accessibilityLabel)]) label = [e accessibilityLabel];
+        if ([e respondsToSelector:@selector(accessibilityIdentifier)]) ident = [e accessibilityIdentifier];
+        if ([e respondsToSelector:@selector(accessibilityFrame)]) fr = [e accessibilityFrame];
+        if ([e respondsToSelector:@selector(accessibilityTraits)]) traits = [e accessibilityTraits];
+        NSMutableString *s = [NSMutableString stringWithFormat:@"%@(%.0f,%.0f %.0fx%.0f) tr=%llu",
+                              cls, fr.origin.x, fr.origin.y, fr.size.width, fr.size.height,
+                              (unsigned long long)traits];
+        if (label.length) {
+            NSString *one = [label stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+            [s appendFormat:@" L=%@", one.length > 40 ? [one substringToIndex:40] : one];
+        }
+        if (ident.length) [s appendFormat:@" id=%@", ident.length > 24 ? [ident substringToIndex:24] : ident];
+        return s.length > 170 ? [s substringToIndex:170] : s;
+    } @catch (NSException *ex) { return @""; }
+}
+
+static void fjProbeAXCollectElements(NSArray *els, NSInteger depth, NSMutableArray<NSString *> *out) {
+    if (![els isKindOfClass:NSArray.class] || depth > 10 || out.count >= 45) return;
+    for (id e in els) {
+        if (out.count >= 45) break;
+        if ([e isKindOfClass:NSArray.class]) { fjProbeAXCollectElements((NSArray *)e, depth + 1, out); continue; }
+        if ([e isKindOfClass:UIView.class]) continue; // UIView 由 subviews 递归处理
+        NSString *d = fjProbeAXDesc(e);
+        if (d.length) [out addObject:d];
+        @try {
+            if ([e respondsToSelector:@selector(accessibilityElements)]) {
+                id sub = [e accessibilityElements];
+                if ([sub isKindOfClass:NSArray.class] && ((NSArray *)sub).count) {
+                    fjProbeAXCollectElements((NSArray *)sub, depth + 1, out);
+                }
+            }
+        } @catch (NSException *ex) {}
+    }
+}
+
+static void fjProbeAXWalkView(UIView *v, NSInteger depth, NSMutableArray<NSString *> *out) {
+    if (!v || depth > 16 || out.count >= 45) return;
+    if (v.hidden || v.alpha <= 0.01) return;
+    @try {
+        // 视图自身若带无障碍标签也记录（自绘容器有时直接把按钮标签挂在节点上）
+        NSString *vl = v.accessibilityLabel;
+        if (vl.length) {
+            NSString *one = [vl stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+            [out addObject:[NSString stringWithFormat:@"· 视图 %@(%.0f,%.0f %.0fx%.0f) L=%@",
+                            NSStringFromClass(v.class), v.frame.origin.x, v.frame.origin.y,
+                            v.frame.size.width, v.frame.size.height,
+                            one.length > 30 ? [one substringToIndex:30] : one]];
+        }
+        // 1) 新式 accessibilityElements（自绘容器常返回 UIAccessibilityElement 数组）
+        id els = nil;
+        if ([v respondsToSelector:@selector(accessibilityElements)]) els = v.accessibilityElements;
+        if ([els isKindOfClass:NSArray.class] && ((NSArray *)els).count) {
+            NSInteger before = out.count;
+            fjProbeAXCollectElements((NSArray *)els, depth, out);
+            if (out.count > before) {
+                [out insertObject:[NSString stringWithFormat:@"· 容器 %@ els=%lu", NSStringFromClass(v.class),
+                                   (unsigned long)((NSArray *)els).count] atIndex:before];
+            }
+        }
+        // 2) 旧式 accessibilityElementCount/AtIndex（部分自绘引擎只实现这套）
+        if ([v respondsToSelector:@selector(accessibilityElementCount)]) {
+            NSInteger cnt = [v accessibilityElementCount];
+            if (cnt > 0 && cnt < 120) {
+                for (NSInteger i = 0; i < cnt && out.count < 70; i++) {
+                    id el = [v accessibilityElementAtIndex:i];
+                    if (!el || [el isKindOfClass:UIView.class]) continue;
+                    [out addObject:[NSString stringWithFormat:@"· 旧API[%ld] %@", (long)i, fjProbeAXDesc(el)]];
+                }
+            }
+        }
+    } @catch (NSException *ex) {}
+    for (UIView *s in v.subviews) fjProbeAXWalkView(s, depth + 1, out);
+}
+
+static void fjProbeDumpAX(NSString *tag) {
+    @try {
+        NSMutableArray<NSString *> *out = [NSMutableArray array];
+        for (UIWindow *w in UIApplication.sharedApplication.windows) {
+            if (w.hidden || w.alpha <= 0.01) continue;
+            UIView *root = w.rootViewController.view ?: w;
+            fjProbeAXWalkView(root, 0, out);
+            if (out.count >= 45) break;
+        }
+        fjRecord([NSString stringWithFormat:@"[AX@%@] 共%lu项", tag, (unsigned long)out.count]);
+        for (NSString *s in out) {
+            if (sFJAXLogCount >= 120) { fjRecord(@"[AX] 日志条数达上限"); break; }
+            sFJAXLogCount++;
+            fjRecord([NSString stringWithFormat:@"[AX@%@] %@", tag, s.length > 170 ? [s substringToIndex:170] : s]);
+        }
+    } @catch (NSException *e) {
+        fjRecord([NSString stringWithFormat:@"[AX@%@] 异常: %@", tag, e.reason]);
+    }
+}
+
+static BOOL fjProbeIsAddFriendAX(id e) {
+    @try {
+        NSString *label = nil;
+        if ([e respondsToSelector:@selector(accessibilityLabel)]) label = [e accessibilityLabel];
+        if (!label.length) return NO;
+        if ([label containsString:@"取消"] || [label containsString:@"已添加"] || [label containsString:@"已是好友"]) return NO;
+        return [label containsString:@"加好友"] || [label containsString:@"添加好友"] ||
+               [label containsString:@"加为好友"] || [label containsString:@"申请加"];
+    } @catch (NSException *ex) { return NO; }
+}
+
+static void fjProbeAXCollectCandidates(UIView *v, NSInteger depth, NSMutableArray *out) {
+    if (!v || depth > 16 || out.count >= 10) return;
+    if (v.hidden || v.alpha <= 0.01) return;
+    @try {
+        id els = nil;
+        if ([v respondsToSelector:@selector(accessibilityElements)]) els = v.accessibilityElements;
+        if ([els isKindOfClass:NSArray.class]) {
+            for (id e in (NSArray *)els) {
+                if (![e isKindOfClass:UIView.class] && fjProbeIsAddFriendAX(e)) {
+                    if (![out containsObject:e]) [out addObject:e];
+                }
+            }
+        }
+        if ([v respondsToSelector:@selector(accessibilityElementCount)]) {
+            NSInteger cnt = [v accessibilityElementCount];
+            if (cnt > 0 && cnt < 120) {
+                for (NSInteger i = 0; i < cnt && out.count < 10; i++) {
+                    id el = [v accessibilityElementAtIndex:i];
+                    if (el && ![el isKindOfClass:UIView.class] && fjProbeIsAddFriendAX(el)) {
+                        if (![out containsObject:el]) [out addObject:el];
+                    }
+                }
+            }
+        }
+    } @catch (NSException *ex) {}
+    for (UIView *s in v.subviews) fjProbeAXCollectCandidates(s, depth + 1, out);
+}
+
+// 读取手势的 target/action（UIGestureRecognizer 私有 _targets）
+static NSString *fjProbeGestureTargetsStr(UIGestureRecognizer *g) {
+    @try {
+        id targets = [g valueForKey:@"_targets"];
+        if ([targets isKindOfClass:NSArray.class]) {
+            NSMutableArray<NSString *> *parts = [NSMutableArray array];
+            for (id t in (NSArray *)targets) {
+                id target = nil;
+                SEL action = NULL;
+                @try {
+                    Ivar ti = class_getInstanceVariable([t class], "_target");
+                    if (ti) target = object_getIvar(t, ti);
+                    Ivar ai = class_getInstanceVariable([t class], "_action");
+                    if (ai) {
+                        void *raw = (__bridge void *)object_getIvar(t, ai);
+                        action = (SEL)raw;
+                    }
+                } @catch (NSException *ex) {}
+                NSString *ts = target ? NSStringFromClass([target class]) : @"?";
+                NSString *as = action ? NSStringFromSelector(action) : @"?";
+                [parts addObject:[NSString stringWithFormat:@"%@.%@", ts, as]];
+            }
+            return [parts componentsJoinedByString:@","];
+        }
+    } @catch (NSException *ex) {}
+    return @"";
+}
+
+static void fjProbeCollectGestureViews(UIView *v, NSInteger depth, NSMutableArray<UIView *> *out) {
+    if (!v || depth > 20 || out.count >= 12) return;
+    NSString *cn = NSStringFromClass(v.class);
+    if (([cn containsString:@"CKPView"] || [cn containsString:@"CKFalcon"] || [v isKindOfClass:UIControl.class]) &&
+        v.gestureRecognizers.count) {
+        [out addObject:v];
+    }
+    for (UIView *s in v.subviews) fjProbeCollectGestureViews(s, depth + 1, out);
+}
+
+static void fjProbeDumpGestures(void) {
+    @try {
+        NSMutableArray<UIView *> *vs = [NSMutableArray array];
+        for (UIWindow *w in UIApplication.sharedApplication.windows) {
+            if (w.hidden || w.alpha <= 0.01) continue;
+            fjProbeCollectGestureViews(w.rootViewController.view ?: w, 0, vs);
+        }
+        NSInteger n = 0;
+        for (UIView *v in vs) {
+            for (UIGestureRecognizer *g in v.gestureRecognizers) {
+                if (n >= 15) return;
+                n++;
+                fjRecord([NSString stringWithFormat:@"[手势] %@(%.0f,%.0f %.0fx%.0f) %@ tgt=%@",
+                          NSStringFromClass(v.class), v.frame.origin.x, v.frame.origin.y,
+                          v.frame.size.width, v.frame.size.height,
+                          NSStringFromClass(g.class), fjProbeGestureTargetsStr(g)]);
+            }
+        }
+        if (n == 0) fjRecord(@"[手势] 未找到 CKPView/CKFalcon 手势");
+    } @catch (NSException *e) {}
+}
+
+static void fjProbeDumpIvarList(NSString *clsName) {
+    @try {
+        Class c = NSClassFromString(clsName);
+        if (!c) { fjRecord([NSString stringWithFormat:@"[IVAR] %@ 不存在", clsName]); return; }
+        unsigned int n = 0;
+        Ivar *ivs = class_copyIvarList(c, &n);
+        NSMutableString *s = [NSMutableString string];
+        for (unsigned int i = 0; i < n && i < 45; i++) {
+            const char *name = ivs[i] ? ivar_getName(ivs[i]) : NULL;
+            if (name) {
+                if (s.length) [s appendString:@","];
+                [s appendString:[NSString stringWithUTF8String:name]];
+            }
+        }
+        free(ivs);
+        if (s.length > 300) s = [[s substringToIndex:300] mutableCopy];
+        fjRecord([NSString stringWithFormat:@"[IVAR] %@(%u): %@", clsName, n, s]);
+    } @catch (NSException *e) {}
+}
+
+static void fjProbeDumpClassNames(void) {
+    if (sFJClassNamesDumped) return;
+    sFJClassNamesDumped = YES;
+    @try {
+        int numClasses = objc_getClassList(NULL, 0);
+        if (numClasses <= 0) return;
+        Class *classes = (Class *)malloc(sizeof(Class) * (size_t)numClasses);
+        if (!classes) return;
+        numClasses = objc_getClassList(classes, numClasses);
+        NSMutableArray<NSString *> *hits = [NSMutableArray array];
+        NSArray<NSString *> *keys = @[@"rpc", @"mtop", @"falcon", @"social", @"friend", @"ckp", @"bridge"];
+        for (int i = 0; i < numClasses && hits.count < 100; i++) {
+            NSString *name = NSStringFromClass(classes[i]);
+            if (name.length < 4) continue;
+            if ([name hasPrefix:@"NS"] || [name hasPrefix:@"UI"] || [name hasPrefix:@"WK"] ||
+                [name hasPrefix:@"_"] || [name hasPrefix:@"CF"] || [name hasPrefix:@"PL"]) continue;
+            NSString *low = name.lowercaseString;
+            for (NSString *k in keys) {
+                if ([low containsString:k]) { [hits addObject:name]; break; }
+            }
+        }
+        free(classes);
+        NSArray<NSString *> *sorted = [[NSSet setWithArray:hits].allObjects sortedArrayUsingSelector:@selector(compare:)];
+        fjRecord([NSString stringWithFormat:@"[v10.3] 相关类名 %lu 个", (unsigned long)sorted.count]);
+        for (NSUInteger i = 0; i < sorted.count; i += 4) {
+            NSRange r = NSMakeRange(i, MIN(4, sorted.count - i));
+            fjRecord([NSString stringWithFormat:@"[类名] %@", [[sorted subarrayWithRange:r] componentsJoinedByString:@", "]]);
+        }
+    } @catch (NSException *e) {}
+}
+
+static void fjProbeTryAXActivate(void) {
+    if (sFJAXActivated) return;
+    @try {
+        NSMutableArray *cands = [NSMutableArray array];
+        for (UIWindow *w in UIApplication.sharedApplication.windows) {
+            if (w.hidden || w.alpha <= 0.01) continue;
+            UIView *root = w.rootViewController.view ?: w;
+            fjProbeAXCollectCandidates(root, 0, cands);
+        }
+        if (!cands.count) return;
+        id e = cands.firstObject;
+        sFJAXActivated = YES;
+        sFJAXTryCount++;
+        fjRecord([NSString stringWithFormat:@"[v10.3] 找到无障碍『加好友』: %@", fjProbeAXDesc(e)]);
+        BOOL ok = NO;
+        @try {
+            if ([e respondsToSelector:@selector(accessibilityActivate)]) {
+                ok = [(id<UIAccessibility>)e accessibilityActivate];
+            }
+        } @catch (NSException *ex) {}
+        fjRecord([NSString stringWithFormat:@"[v10.3] accessibilityActivate=%@ (第%ld次)", ok ? @"YES" : @"NO", (long)sFJAXTryCount]);
+        if (!ok && sFJAXTryCount < 5) sFJAXActivated = NO; // 返回 NO 时允许后续 tick 重试，最多 5 次
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            fjProbeDumpAX(@"激活后");
+            fjProbeDumpGestures();
+        });
+    } @catch (NSException *e) {}
+}
+
 // 【v10.2-probe】资料页控件树：每行一个控件（短），用于定位资料页的“加好友”按钮到底是什么
 static NSInteger sFJProbeHierBudget = 0;
 static void fjProbeDumpHier(UIView *v, NSInteger depth, NSInteger *idx) {
@@ -486,12 +777,20 @@ static void fjProbeSnapshotProfile(void) {
             if (!sFJHierDumped || ![vcn isEqualToString:sFJHierDumpedVC]) {
                 sFJHierDumped = YES;
                 sFJHierDumpedVC = [vcn copy];
-                fjRecord([NSString stringWithFormat:@"[v10.2] 开始 dump 控件树 VC=%@", vcn]);
+                fjRecord([NSString stringWithFormat:@"[v10.3] 开始 dump 控件树 VC=%@", vcn]);
                 sFJProbeHierBudget = 130;
                 NSInteger idx = 0;
                 UIView *root = w.rootViewController.view ?: w;
                 fjProbeDumpHier(root, 0, &idx);
-                fjRecord([NSString stringWithFormat:@"[v10.2] 控件树 dump 完成 共%ld个节点", (long)idx]);
+                fjRecord([NSString stringWithFormat:@"[v10.3] 控件树 dump 完成 共%ld个节点", (long)idx]);
+                // 【v10.3】资料页是 Falcon 自绘引擎：额外 dump 手势 target/action 和无障碍树
+                if (!sFJGestureDumped) {
+                    sFJGestureDumped = YES;
+                    fjProbeDumpGestures();
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        fjProbeDumpAX(@"资料页");
+                    });
+                }
             }
         }
         // 3. 每个 webview 的好友按钮 DOM
@@ -532,7 +831,17 @@ static void fjProbeStartProfileProbe(NSString *reason) {
     sFJProfileLastSnap = nil;
     sFJHierDumped = NO;
     sFJHierDumpedVC = nil;
-    fjRecord([NSString stringWithFormat:@"[v10.2-probe] 检测到进入资料页(%@)，开始快照取证", reason ?: @"?"]);
+    sFJAXActivated = NO;
+    sFJAXTryCount = 0;
+    sFJAXAfterTapDumped = NO;
+    sFJGestureDumped = NO;
+    fjRecord([NSString stringWithFormat:@"[v10.3-probe] 检测到进入资料页(%@)，开始快照+无障碍树取证", reason ?: @"?"]);
+    // 【v10.3】枚举可能相关的内部类名 + Falcon 页面类 ivar，供下一轮定位 RPC 通道
+    fjProbeDumpClassNames();
+    fjProbeDumpIvarList(@"B2HPageViewController");
+    fjProbeDumpIvarList(@"B2HPageView");
+    fjProbeDumpIvarList(@"CKFalconPageView");
+    fjProbeDumpIvarList(@"CKPView");
     if (sFJProfileTimer) { dispatch_source_cancel(sFJProfileTimer); sFJProfileTimer = nil; }
     sFJProfileTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(sFJProfileTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
@@ -541,10 +850,13 @@ static void fjProbeStartProfileProbe(NSString *reason) {
         sFJProfileProbeTicks++;
         if (sFJProfileProbeTicks > 18) {
             if (sFJProfileTimer) { dispatch_source_cancel(sFJProfileTimer); sFJProfileTimer = nil; }
-            fjRecord(@"[v10.2-probe] 资料页快照结束（18次）");
+            if (!sFJAXActivated) fjRecord(@"[v10.3] 快照结束，仍未从无障碍树找到『加好友』按钮");
+            fjRecord(@"[v10.3-probe] 资料页快照结束（18次）");
             return;
         }
         fjProbeSnapshotProfile();
+        // 【v10.3】资料页渲染约 2 秒后，每轮尝试从无障碍树找『加好友』并 accessibilityActivate（只激活一次）
+        if (sFJProfileProbeTicks >= 2) fjProbeTryAXActivate();
     });
     dispatch_resume(sFJProfileTimer);
 }
@@ -562,6 +874,13 @@ static void fjHookedSendEvent(id self, SEL _cmd, UIEvent *ev) {
                     sFJProbeTapLogCount++;
                     fjRecord([NSString stringWithFormat:@"[点击定位] (%.0f,%.0f) %@",
                               pt.x, pt.y, v ? chain : @"view=nil"]);
+                    // 【v10.3】点击资料页按钮后 0.8s dump 一次无障碍树，观察是否弹出验证/提示
+                    if (!sFJAXAfterTapDumped) {
+                        sFJAXAfterTapDumped = YES;
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            fjProbeDumpAX(@"点击后");
+                        });
+                    }
                 }
             }
         }
@@ -630,7 +949,7 @@ static void fjProbeBegin(id bridge, NSString *shareId) {
     if (!sFJProbeOps) sFJProbeOps = [NSMutableSet set];
     [sFJProbeOps removeAllObjects];
     sFJProbeHitCount = 0;
-    fjRecord(@"[v10.2-probe] 已锁定对方：抓包模式。请①点森林页『加好友』②在资料页再点一次『加好友』");
+    fjRecord(@"[v10.3-probe] 已锁定对方：请①点森林页『加好友』②进资料页后点右下角『加好友』（本版会自动尝试无障碍激活+抓请求）");
     __weak id weakBridge = bridge;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         fjProbeInstallClickHook(weakBridge);
@@ -1475,7 +1794,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·抓包 v10.2-probe";
+    title.text = @"🎯 加好友·抓包 v10.3-probe";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -1837,6 +2156,52 @@ static id fjHookedDataTask(id self, SEL _cmd, NSURLRequest *req) {
     return ((id (*)(id, SEL, NSURLRequest *))sFJOrigDataTask)(self, _cmd, req);
 }
 
+// 【v10.3-probe】覆盖其它网络入口：NSURLSessionTask resume（所有 session task，含 uploadTask）、NSURLConnection 三件套
+static IMP sFJOrigTaskResume = NULL;
+static void fjHookedTaskResume(id self, SEL _cmd) {
+    @try {
+        if (sFJProfileProbeOn) {
+            NSURLRequest *req = nil;
+            @try { req = [self valueForKey:@"originalRequest"]; } @catch (NSException *e) {}
+            if (![req isKindOfClass:NSURLRequest.class]) {
+                @try { req = [self valueForKey:@"currentRequest"]; } @catch (NSException *e) {}
+            }
+            if ([req isKindOfClass:NSURLRequest.class]) fjLogNetRequest(req, @"task-resume");
+        }
+    } @catch (NSException *e) {}
+    if (sFJOrigTaskResume) ((void (*)(id, SEL))sFJOrigTaskResume)(self, _cmd);
+}
+
+static IMP sFJOrigConnAsync = NULL;
+static void fjHookedConnAsync(id self, SEL _cmd, NSURLRequest *req, NSOperationQueue *q,
+                              void (^cb)(NSURLResponse *, NSData *, NSError *)) {
+    fjLogNetRequest(req, @"conn-async");
+    if (sFJOrigConnAsync) {
+        ((void (*)(id, SEL, NSURLRequest *, NSOperationQueue *,
+                  void (^)(NSURLResponse *, NSData *, NSError *)))sFJOrigConnAsync)(self, _cmd, req, q, cb);
+    }
+}
+
+static IMP sFJOrigConnSync = NULL;
+static NSData *fjHookedConnSync(id self, SEL _cmd, NSURLRequest *req,
+                                NSURLResponse * __autoreleasing *resp, NSError * __autoreleasing *err) {
+    fjLogNetRequest(req, @"conn-sync");
+    if (sFJOrigConnSync) {
+        return ((NSData *(*)(id, SEL, NSURLRequest *,
+                             NSURLResponse * __autoreleasing *, NSError * __autoreleasing *))sFJOrigConnSync)(self, _cmd, req, resp, err);
+    }
+    return nil;
+}
+
+static IMP sFJOrigConnDelegate = NULL;
+static id fjHookedConnDelegate(id self, SEL _cmd, NSURLRequest *req, id delegate) {
+    fjLogNetRequest(req, @"conn-delegate");
+    if (sFJOrigConnDelegate) {
+        return ((id (*)(id, SEL, NSURLRequest *, id))sFJOrigConnDelegate)(self, _cmd, req, delegate);
+    }
+    return nil;
+}
+
 static NSInteger sFJNavLogCount = 0;
 static void fjDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
     sFJCurrentBridge = self;
@@ -1905,7 +2270,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友抓包版 v10.2-probe 已加载（资料页控件树dump+点击链+POST网络抓包）");
+        fjRecord(@"🚀 加好友抓包版 v10.3-probe 已加载（资料页无障碍树自动激活+手势target+网络全入口抓包）");
 
         // 【v10.0-probe】不再注入触摸，也不再 hook hitTest（v9.3 的那行安装已移除，源码保留备查）
 
@@ -1927,6 +2292,14 @@ static void fjInstall(void) {
         // 【v10.0-probe】原生网络层抓包（只读记录，不改行为）+ H5 抓包日志读取定时器
         fjHook([NSURLSession class], @selector(dataTaskWithRequest:completionHandler:), (IMP)fjHookedDataTaskComp, &sFJOrigDataTaskComp);
         fjHook([NSURLSession class], @selector(dataTaskWithRequest:), (IMP)fjHookedDataTask, &sFJOrigDataTask);
+        // 【v10.3-probe】补网络入口：NSURLSessionTask resume（覆盖所有 task/uploadTask）+ NSURLConnection 类方法
+        fjHook([NSURLSessionTask class], @selector(resume), (IMP)fjHookedTaskResume, &sFJOrigTaskResume);
+        Class connMeta = object_getClass([NSURLConnection class]);
+        if (connMeta) {
+            fjHook(connMeta, @selector(sendAsynchronousRequest:queue:completionHandler:), (IMP)fjHookedConnAsync, &sFJOrigConnAsync);
+            fjHook(connMeta, @selector(sendSynchronousRequest:returningResponse:error:), (IMP)fjHookedConnSync, &sFJOrigConnSync);
+            fjHook(connMeta, @selector(connectionWithRequest:delegate:), (IMP)fjHookedConnDelegate, &sFJOrigConnDelegate);
+        }
         // 【v10.1-probe】被动记录用户在资料页的点击位置/控件（不拦截、不修改事件）
         fjHook([UIWindow class], @selector(sendEvent:), (IMP)fjHookedSendEvent, &sFJOrigSendEvent);
         fjStartNetLogTimer();
@@ -1974,6 +2347,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v10.2-probe installed (profile view hierarchy dump + tap chain + net sniffer).");
+        NSLog(@"[FriendJump] v10.3-probe installed (Falcon accessibility activation + gestures + full net sniffer).");
     }
 }
