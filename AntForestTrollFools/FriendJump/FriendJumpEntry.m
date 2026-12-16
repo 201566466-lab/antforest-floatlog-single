@@ -189,8 +189,28 @@ static void fjReportFlush(BOOL force) {
         });
     }
 }
+// 【v11.1】只上报关键流程日志（抓包/H5/JSBridge/DOM 等噪音留在本地面板，不上报）
+static BOOL fjIsKeyReportLine(NSString *line) {
+    if (!line.length) return NO;
+    // 明确排除的噪音标签
+    NSArray *noise = @[@"[抓包]", @"[JS调用]", @"[DOM按钮]", @"[点击记录]", @"[AX@",
+                       @"[快照#", @"[资料页DOM", @"[资料页快照", @"[手势]", @"[IVAR]",
+                       @"[类名]", @"[v10.4 类名]", @"[控件树", @"[v10.4] CKP", @"[v10.4] 方法",
+                       @"[v10.4] 开始 dump", @"[v10.4] 控件树 dump", @"[v10.4-probe]",
+                       @"[自动加]", @"[真实触摸]", @"[点击定位]", @"[抓取]"];
+    for (NSString *n in noise) if ([line containsString:n]) return NO;
+    // 关键节点白名单
+    NSArray *keys = @[@"已加载", @"[扫码]", @"[目标]", @"[好友]", @"[跳转]", @"自动点森林页",
+                      @"已进入资料页", @"oneTapGesture", @"自动点按", @"自动进入对方蚂蚁森林",
+                      @"验证弹窗", @"流程完成", @"已清除会话缓存", @"锁定对方", @"等待超时",
+                      @"放弃", @"失败", @"异常", @"错误", @"未定位", @"未识别", @"未能退出"];
+    for (NSString *k in keys) if ([line containsString:k]) return YES;
+    // 其余（未知但非噪音）也上报，避免漏掉重要信息
+    return YES;
+}
 // 由 fjRecord 调用：把一行日志放入上报缓冲
 static void fjReportPushLine(NSString *line) {
+    if (!fjIsKeyReportLine(line)) return;   // 【v11.1】噪音不上报
     @synchronized (sFJReportLock) {
         if (!sFJReportBuf) sFJReportBuf = [NSMutableArray array];
         [sFJReportBuf addObject:line];
@@ -2491,7 +2511,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·自动 v11.0";
+    title.text = @"🎯 加好友·自动 v11.1";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -2964,7 +2984,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v11.0 已加载（日志自动上报服务器，无需手动复制）");
+        fjRecord(@"🚀 加好友插件 v11.1 已加载（关键日志上报，抓包噪音仅留本地）");
 
         // 【v10.0-probe】不再注入触摸，也不再 hook hitTest（v9.3 的那行安装已移除，源码保留备查）
 
@@ -3049,6 +3069,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v11.0 installed (auto log upload to server).");
+        NSLog(@"[FriendJump] v11.1 installed (key-log-only upload).");
     }
 }
