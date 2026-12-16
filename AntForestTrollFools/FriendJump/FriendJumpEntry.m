@@ -29,7 +29,19 @@ static NSInteger const FJButtonTag = 941205;                 // 原插件 941204
 static NSString * const FJButtonXKey = @"FJButtonX";
 static NSString * const FJButtonYKey = @"FJButtonY";
 static NSString * const FJLogFileName = @"AntForestFriendJumpProbe.log";
+// 【v11.0】日志自动上报：地址/token 都放这里，可随时改。用 NSUserDefaults 可覆盖（面板可配置）。
+static NSString * const FJReportURLKey  = @"FJReportURL";
+static NSString * const FJReportTOKENKey = @"FJReportTOKEN";
+static NSString * const FJReportURLDefault  = @"https://www.666661314.xyz/fj_log.php";
+static NSString * const FJReportTOKENDefault = @"fjlog_20261216_a7x9";
 static NSString * const FJInstallMarker = @"antforestFriendJumpHooksInstalled";
+// 【v11.0】上报内部状态
+static IMP sFJReportOrigDataTask = NULL;          // hook 前保存的原始 dataTask IMP（绕过抓包 hook）
+static NSMutableArray<NSString *> *sFJReportBuf = nil;
+static id sFJReportLock = nil;                    // 固定锁对象（fjEnsureLogs 中初始化）
+static NSInteger sFJReportBatchSize = 12;         // 攒够多少条立即上报
+static NSTimeInterval sFJReportLastFlush = 0;     // 上次上报时间
+static dispatch_source_t sFJReportTimer = nil;
 static const void *FJCollapsedKey = &FJCollapsedKey;
 static const void *FJPanelTagKey = &FJPanelTagKey;
 
@@ -117,6 +129,8 @@ static void fjEnsureLogs(void) {
     dispatch_once(&once, ^{
         sFJLogs = [NSMutableArray array];
         sFJSeen = [NSMutableSet set];
+        if (!sFJReportLock) sFJReportLock = [NSObject new];   // 【v11.0】上报锁
+        if (!sFJReportBuf) sFJReportBuf = [NSMutableArray array];
         @try {
             NSString *content = [NSString stringWithContentsOfFile:fjLogPath() encoding:NSUTF8StringEncoding error:nil];
             if (content.length) {
@@ -127,6 +141,70 @@ static void fjEnsureLogs(void) {
             }
         } @catch (NSException *e) {}
     });
+}
+
+#pragma mark - 【v11.0】日志自动上报到宝塔服务器
+// 读取上报地址/token（NSUserDefaults 可覆盖默认值）
+static NSString *fjReportURL(void) {
+    NSString *u = [[NSUserDefaults standardUserDefaults] stringForKey:FJReportURLKey];
+    return (u.length > 0) ? u : FJReportURLDefault;
+}
+static NSString *fjReportToken(void) {
+    NSString *t = [[NSUserDefaults standardUserDefaults] stringForKey:FJReportTOKENKey];
+    return (t.length > 0) ? t : FJReportTOKENDefault;
+}
+// 判断一个 URL 是否是我们自己的上报地址（抓包 hook 用它来自我过滤）
+static BOOL fjIsReportURL(NSString *u) {
+    return [u containsString:@"fj_log.php"] || [u containsString:@"666661314.xyz"];
+}
+// 真正把当前缓冲的日志 POST 出去（后台、绕过 hook）
+static void fjReportFlush(BOOL force) {
+    @synchronized (sFJReportLock) {
+        if (!sFJReportBuf || sFJReportBuf.count == 0) return;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (!force && sFJReportBuf.count < sFJReportBatchSize && (now - sFJReportLastFlush) < 4.0) return;
+        sFJReportLastFlush = now;
+        NSArray *batch = [sFJReportBuf copy];
+        [sFJReportBuf removeAllObjects];
+        NSString *body = [batch componentsJoinedByString:@"\n"];
+        NSString *token = fjReportToken();
+        NSString *urlStr = fjReportURL();
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+            @try {
+                NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]
+                                                                  cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                              timeoutInterval:10];
+                req.HTTPMethod = @"POST";
+                [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+                NSDictionary *obj = @{@"token": token, @"log": body};
+                NSData *json = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+                req.HTTPBody = json;
+                if (sFJReportOrigDataTask) {
+                    NSURLSession *sess = [NSURLSession sharedSession];
+                    void (^cb)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {};
+                    id task = ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))sFJReportOrigDataTask)(sess, @selector(dataTaskWithRequest:completionHandler:), req, cb);
+                    [task resume];
+                }
+            } @catch (NSException *e) {}
+        });
+    }
+}
+// 由 fjRecord 调用：把一行日志放入上报缓冲
+static void fjReportPushLine(NSString *line) {
+    @synchronized (sFJReportLock) {
+        if (!sFJReportBuf) sFJReportBuf = [NSMutableArray array];
+        [sFJReportBuf addObject:line];
+    }
+    fjReportFlush(NO);
+}
+// 定时兜底 flush（每 5 秒），保证低频日志也能上报
+static void fjStartReportTimer(void) {
+    if (sFJReportTimer) return;
+    sFJReportTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0));
+    dispatch_source_set_timer(sFJReportTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+                              (uint64_t)(5 * NSEC_PER_SEC), (uint64_t)(1 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(sFJReportTimer, ^{ fjReportFlush(NO); });
+    dispatch_resume(sFJReportTimer);
 }
 
 // 记录一条探测日志（去重、落盘、内存保留）
@@ -143,6 +221,7 @@ static void fjRecord(NSString *line) {
         while (sFJLogs.count > FJMaxLogs) [sFJLogs removeObjectAtIndex:0];
         epoch = sFJLogWriteEpoch;
     }
+    fjReportPushLine(text);   // 【v11.0】同步上报到宝塔服务器（去重后的新日志）
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
         // 【v4.3.2】若期间用户点了清空日志，版本已变，放弃这次写回
         @synchronized (sFJLogs) {
@@ -2412,7 +2491,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·自动 v10.9-probe";
+    title.text = @"🎯 加好友·自动 v11.0";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -2740,6 +2819,7 @@ static void fjLogNetRequest(NSURLRequest *req, NSString *tag) {
     if (!req || sFJNetLogCount >= 80) return;
     @try {
         NSString *u = req.URL.absoluteString ?: @"";
+        if (fjIsReportURL(u)) return;   // 【v11.0】忽略我们自己的日志上报请求
         NSString *m = req.HTTPMethod ?: @"GET";
         NSData *b = req.HTTPBody;
         NSString *bs = @"";
@@ -2884,7 +2964,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v10.9-probe 已加载（成功/换目标自动清理会话缓存，连续扫码都可自动加）");
+        fjRecord(@"🚀 加好友插件 v11.0 已加载（日志自动上报服务器，无需手动复制）");
 
         // 【v10.0-probe】不再注入触摸，也不再 hook hitTest（v9.3 的那行安装已移除，源码保留备查）
 
@@ -2903,6 +2983,10 @@ static void fjInstall(void) {
             fjHook(bridge, @selector(_doFlushMessageQueue:url:), (IMP)fjDoFlushMessageQueue, (IMP *)&origFJFlush);
         }
 
+        // 【v11.0】hook 前保存原始 dataTask IMP 供日志上报专用（绕过所有抓包 hook，避免递归）
+        if (!sFJReportOrigDataTask) {
+            sFJReportOrigDataTask = class_getMethodImplementation([NSURLSession class], @selector(dataTaskWithRequest:completionHandler:));
+        }
         // 【v10.0-probe】原生网络层抓包（只读记录，不改行为）+ H5 抓包日志读取定时器
         fjHook([NSURLSession class], @selector(dataTaskWithRequest:completionHandler:), (IMP)fjHookedDataTaskComp, &sFJOrigDataTaskComp);
         fjHook([NSURLSession class], @selector(dataTaskWithRequest:), (IMP)fjHookedDataTask, &sFJOrigDataTask);
@@ -2920,6 +3004,7 @@ static void fjInstall(void) {
         Class ckpCls0 = NSClassFromString(@"CKPView");
         if (ckpCls0) fjHook(ckpCls0, NSSelectorFromString(@"oneTapGesture:"), (IMP)fjHookedOneTapGesture, &sFJOrigOneTap);
         fjStartNetLogTimer();
+        fjStartReportTimer();   // 【v11.0】日志自动上报定时器
 
         // App 激活时延迟挂按钮
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification * _Nonnull n) {
@@ -2964,6 +3049,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v10.9-probe installed (session state auto cleanup after success).");
+        NSLog(@"[FriendJump] v11.0 installed (auto log upload to server).");
     }
 }
