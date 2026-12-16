@@ -189,7 +189,7 @@ static void fjReportFlush(BOOL force) {
         });
     }
 }
-// 【v11.1】只上报关键流程日志（抓包/H5/JSBridge/DOM 等噪音留在本地面板，不上报）
+// 【V12】只上报关键流程日志（抓包/H5/JSBridge/DOM 等噪音留在本地面板，不上报）
 static BOOL fjIsKeyReportLine(NSString *line) {
     if (!line.length) return NO;
     // 明确排除的噪音标签
@@ -210,7 +210,7 @@ static BOOL fjIsKeyReportLine(NSString *line) {
 }
 // 由 fjRecord 调用：把一行日志放入上报缓冲
 static void fjReportPushLine(NSString *line) {
-    if (!fjIsKeyReportLine(line)) return;   // 【v11.1】噪音不上报
+    if (!fjIsKeyReportLine(line)) return;   // 【V12】噪音不上报
     @synchronized (sFJReportLock) {
         if (!sFJReportBuf) sFJReportBuf = [NSMutableArray array];
         [sFJReportBuf addObject:line];
@@ -2511,7 +2511,7 @@ static void fjShowPanel(void) {
     [mask addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 100, 30)];
-    title.text = @"🎯 加好友·自动 v11.1";
+    title.text = @"🎯 加好友·自动 V12";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:16];
     [card addSubview:title];
@@ -2984,7 +2984,7 @@ static void fjInstall(void) {
         if (!first) return; // 已安装（防重复注入）
 
         fjEnsureLogs();
-        fjRecord(@"🚀 加好友插件 v11.1 已加载（关键日志上报，抓包噪音仅留本地）");
+        fjRecord(@"🚀 加好友插件 V12 已加载（关键日志上报，抓包噪音仅留本地）");
 
         // 【v10.0-probe】不再注入触摸，也不再 hook hitTest（v9.3 的那行安装已移除，源码保留备查）
 
@@ -3069,6 +3069,6 @@ static void fjInstall(void) {
             });
         }];
 
-        NSLog(@"[FriendJump] v11.1 installed (key-log-only upload).");
+        NSLog(@"[FriendJump] V12 installed (key-log-only upload).");
     }
 }
